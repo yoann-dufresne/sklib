@@ -25,3 +25,4 @@ lives in [`../reference/`](../reference/) (plus the git-ignored microbench scrat
 
 ### Cross-cutting sweeps
 - [`OPTIM_SWEEP_2026-07.md`](OPTIM_SWEEP_2026-07.md) — full from-scratch sweep over all three workloads (no prior journal read, everything re-measured): noise-floor protocol, time map per workload × width, 19 levers instructed (7 landed, 7 measured-and-rejected incl. PGO and record packing, 5 untested). construct +7…+49 %, query +18…+172 %, setop +1…+3,5 %; byte-identical output throughout. Also reports a pre-existing `construct` segfault for `2m − b ≥ 8·sizeof(gen)`.
+- [`OPTIM_2026-12.md`](OPTIM_2026-12.md) - accélération mensuelle : requêtes x1,3 à x3,6, construction x1,1 à x1,3, opérations ensemblistes x1,05 à x1,17 (k = 15 à 63), avec les pistes écartées et les suivantes.
