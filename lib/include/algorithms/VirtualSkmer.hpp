@@ -149,9 +149,11 @@ class SlidingWindow {
     std::vector<uint64_t> next;
 
 public:
-    void slide(std::vector<uint64_t> new_next) {
-        this->current = std::move(this->next);
-        this->next = std::move(new_next);
+    // Shift by one column: fill(ids) overwrites the oldest buffer, which becomes the right column.
+    template<typename Fill>
+    void slide(Fill&& fill) {
+        std::swap(current, next);
+        fill(next);
     }
     const std::vector<uint64_t>& left() const {return current;}
     const std::vector<uint64_t>& right() const {return next;}
@@ -633,7 +635,7 @@ class SortedVirtualSkmerList {
         // initialize columns ids, sliding window of column ids, vectors to store overlaps
         uint64_t right_column_position {0};
         uint64_t left_column_position {0};
-        km::sortedlist::util::SlidingWindow window;
+        km::sortedlist::util::SlidingWindow& window = m_window;
         // Members, not locals: this routine runs once per bucket (thousands of them) and the chain
         // buffers were rebuilt from scratch each time — candidate_overlaps grew from zero on every
         // bucket, and valid_overlaps was re-declared INSIDE the column loop (below), so every column
@@ -657,18 +659,17 @@ class SortedVirtualSkmerList {
         // identical input and the output is byte-identical.
         if (!col_offsets)
             build_enumeration_csr(skmer_enumeration, m_manip.k - m_manip.m + 1);
-        auto column_ids = [&](uint64_t pos) -> std::vector<uint64_t> {
+        auto fill_column_ids = [&](uint64_t pos, std::vector<uint64_t>& ids) {
             if (col_offsets) {
                 const uint64_t lo {(*col_offsets)[pos]}, hi {(*col_offsets)[pos + 1]};
-                std::vector<uint64_t> ids(hi - lo);
+                ids.resize(hi - lo);
                 std::iota(ids.begin(), ids.end(), lo);
-                return ids;
             }
-            return sort_column_from_csr(skmer_enumeration, pos);
+            else sort_column_from_csr(skmer_enumeration, pos, ids);
         };
 
         // 0 - sort the column ids based on kmers of the first column
-        window.slide(column_ids(right_column_position));
+        window.slide([&](std::vector<uint64_t>& ids){ fill_column_ids(right_column_position, ids); });
         // cout << "order col " << 0 << "\t";
         // for (const auto& x : window.right())
         //     cout << x << ",";
@@ -694,7 +695,7 @@ class SortedVirtualSkmerList {
         // while there are columns, compute the next column, compute valid overlaps, merge them into VirtualSkmer
         while(right_column_position <= m_manip.k - m_manip.m ){
             // 1 - sort the column ids based on kmers
-            window.slide(column_ids(right_column_position));
+            window.slide([&](std::vector<uint64_t>& ids){ fill_column_ids(right_column_position, ids); });
             // cout << "order col " << right_column_position << "\t";
             // for (const auto& x : window.right())
             //     cout << x << ",";
@@ -864,8 +865,8 @@ class SortedVirtualSkmerList {
     // Reused scratch for get_candidate_overlaps' hash join (array-based chaining over the right
     // column's overlap (k-1)-mer keys), so the join is O(R+L) with no per-column sort / binary search.
     std::vector<typename Skmer<kuint>::pair> m_gco_keys;   // right column's overlap keys (parallel to right_column)
-    std::vector<int64_t> m_gco_head;                       // hash bucket -> first right index in its chain, or -1
-    std::vector<int64_t> m_gco_next;                       // right index -> next index in the same chain, or -1
+    std::vector<int32_t> m_gco_head;                       // hash bucket -> first right index in its chain, or -1
+    std::vector<int32_t> m_gco_next;                       // right index -> next index in the same chain, or -1
     // Column CSR over the enumeration (build_enumeration_csr): column c's valid ids are
     // m_csr_idx[m_csr_off[c] .. m_csr_off[c+1]). Members so the buffers are reused across the
     // buckets a single compactor processes instead of being reallocated per bucket.
@@ -877,6 +878,7 @@ class SortedVirtualSkmerList {
     std::vector<int64_t>  m_csr_diff;                      // per-column count difference array (pass 1)
     // Overlap/chain buffers, reused across every column of every bucket (see
     // generate_sorted_list_from_enumeration): they used to be locals rebuilt per bucket / per column.
+    km::sortedlist::util::SlidingWindow m_window;
     std::vector<overlap> m_candidate_overlaps;
     std::vector<overlap> m_valid_overlaps;
     km::chaining::GreedyScratch m_greedy_scratch;
@@ -927,8 +929,9 @@ class SortedVirtualSkmerList {
     /** sort_column's result for column `pos`, taken from the prebuilt CSR slice instead of a fresh
      * scan. The slice holds exactly the ids sort_column's first pass collected, in the same
      * ascending order, so the is_sorted / sort / unique steps below are the untouched originals and
-     * the returned vector is identical element for element. **/
-    std::vector<uint64_t> sort_column_from_csr(std::vector<Skmer<kuint>> const& enumeration, uint64_t pos) {
+     * the ids written are identical element for element. **/
+    void sort_column_from_csr(std::vector<Skmer<kuint>> const& enumeration, uint64_t pos,
+                              std::vector<uint64_t>& valid_skmer_ids) {
         const uint32_t lo {m_csr_off[pos]}, hi {m_csr_off[pos + 1]};
         const uint32_t n {hi - lo};
         // Sort on PRE-EXTRACTED keys rather than through kmer_compare. The old comparator masked
@@ -952,9 +955,8 @@ class SortedVirtualSkmerList {
             std::sort(m_keybuf.begin(), m_keybuf.end(), key_less);
         auto last = std::unique(m_keybuf.begin(), m_keybuf.end(),
             [](const KeyId& a, const KeyId& b){ return a.key == b.key; });
-        std::vector<uint64_t> valid_skmer_ids(static_cast<size_t>(last - m_keybuf.begin()));
+        valid_skmer_ids.resize(static_cast<size_t>(last - m_keybuf.begin()));
         for (size_t i {0}; i < valid_skmer_ids.size(); ++i) valid_skmer_ids[i] = m_keybuf[i].id;
-        return valid_skmer_ids;
     }
 
     /** Sorts skmer ids based on the kmers they contain at a given positon.
@@ -1064,13 +1066,13 @@ class SortedVirtualSkmerList {
         for (size_t j {0}; j < R; ++j) {
             const size_t h {hash_kpair(m_gco_keys[j]) & mask};
             m_gco_next[j] = m_gco_head[h];
-            m_gco_head[h] = static_cast<int64_t>(j);
+            m_gco_head[h] = static_cast<int32_t>(j);
         }
 
         for (size_t suffix_pos {0}; suffix_pos < L; ++suffix_pos) {
             assert(left_column[suffix_pos] < skmer_enumeration.size());
             const kpair key {m_manip.extract_prefix_suffix(skmer_enumeration[left_column[suffix_pos]], left_position + 1)};
-            for (int64_t j {m_gco_head[hash_kpair(key) & mask]}; j >= 0; j = m_gco_next[static_cast<size_t>(j)])
+            for (int32_t j {m_gco_head[hash_kpair(key) & mask]}; j >= 0; j = m_gco_next[static_cast<size_t>(j)])
                 if (m_gco_keys[static_cast<size_t>(j)] == key)
                     candidate_overlaps.emplace_back(suffix_pos, static_cast<uint64_t>(j));
         }
@@ -1100,6 +1102,7 @@ class SortedVirtualSkmerList {
                        std::vector<overlap> const & valid_overlaps,
                        uint64_t const column_pos)
 {
+    using kpair = typename Skmer<kuint>::pair;
     assert(column_pos <= (m_manip.k - m_manip.m));
 
     // Merge into a reused scratch buffer (ping-pong): we read from `list` and
@@ -1112,114 +1115,62 @@ class SortedVirtualSkmerList {
 
     size_t list_idx = 0;
     size_t col_idx = 0;
-    size_t overlap_idx = 0;
 
-    // Main merge loop
-    while (list_idx < list.size() && col_idx < column.size() &&
-           overlap_idx < valid_overlaps.size()) {
-
-        bool is_left = list[list_idx].expandable and (list[list_idx].last_id == left_column[valid_overlaps[overlap_idx].first] );
-        bool is_right = (column[col_idx] == column[valid_overlaps[overlap_idx].second] );
-
-        if (is_left && is_right) {
-            // CASE A: Both elements are in overlap - merge
-            list[list_idx].add_kmer(skmer_enumeration, m_manip, column[col_idx], column_pos);
-            list[list_idx].last_id = column[col_idx];
-            merged.push_back(std::move(list[list_idx]));
-            list_idx++;
-            col_idx++;
-            overlap_idx++;
-        }
-        else if (is_left) {
-            // CASE B: Only list element in overlap - emit column element,
-            // keep list element pending against the same overlap entry.
+    // The k-mer of column[col_idx] as a super-k-mer of its own: absent nucleotides are set to 1s.
+    const kpair kmer_mask {m_manip.kmer_mask(column_pos)};
+    const kpair absent_mask {m_manip.absent_mask(column_pos)};
+    const uint16_t col_pref {static_cast<uint16_t>(m_manip.k - m_manip.m - column_pos)};
+    const uint16_t col_suff {static_cast<uint16_t>(column_pos)};
+    kpair col_value {};
+    auto load_column = [&] {
+        if (col_idx < column.size()) {
             assert(column[col_idx] < skmer_enumeration.size());
-            auto skmer = m_manip.get_skmer_of_kmer(skmer_enumeration[column[col_idx]], column_pos);
-            merged.emplace_back(
-                skmer.m_pair,
-                skmer.m_pref_size,
-                skmer.m_suff_size,
-                column[col_idx]
-            );
-            col_idx++;
+            col_value = (skmer_enumeration[column[col_idx]].m_pair & kmer_mask) | absent_mask;
         }
-        else if (is_right) {
-            // CASE C: Only column element in overlap - advance list
-            // Close the skmer
-            list[list_idx].expandable = false;
-            merged.push_back(std::move(list[list_idx]));
-            list_idx++;
-        }
-        else {
-            // CASE D: Neither in overlap - compare and emit smaller
-            assert(column[col_idx] < skmer_enumeration.size());
-            auto col_skmer = m_manip.get_skmer_of_kmer(
-                skmer_enumeration[column[col_idx]], column_pos);
+    };
+    auto emit_column = [&] {
+        merged.emplace_back(col_value, col_pref, col_suff, column[col_idx]);
+        ++col_idx;
+        load_column();
+    };
+    // A list element emitted here is NOT extended at column_pos, so it is closed. Leaving it expandable
+    // is a bug: one raw super-k-mer contributes k-mers to several columns under the SAME enumeration
+    // id, so a later column's overlap whose left id is that id would match this stale record (only
+    // last_id is compared) before the record that really ends at the left column, extend it past a gap
+    // and leave it at a list position that is no longer sorted for its new columns. The k-mer set stays
+    // exact, but the per-column sorted invariant breaks, so set-op merges miss shared k-mers (seen on
+    // ocean k=63 --buckets 262144).
+    auto emit_list = [&] {
+        merged.push_back(list[list_idx++]);
+        merged.back().expandable = false;
+    };
 
-            if (list[list_idx].skmer <= col_skmer) {
-                // Close the skmer
-                list[list_idx].expandable = false;
-                merged.push_back(std::move(list[list_idx]));
-                list_idx++;
-            } else {
-                merged.emplace_back(
-                    col_skmer.m_pair,
-                    col_skmer.m_pref_size,
-                    col_skmer.m_suff_size,
-                    column[col_idx]
-                );
-                col_idx++;
+    load_column();
+    for (const auto& [left_idx, right_idx] : valid_overlaps) {
+        // Everything before the two overlapping k-mers, in order. They are the next to come out when
+        // the list reaches the open element ending at the left k-mer / the column reaches the right one.
+        const uint64_t left_id {left_column[left_idx]};
+        while (list_idx < list.size() && col_idx < column.size()) {
+            const bool is_left {list[list_idx].expandable && list[list_idx].last_id == left_id};
+            const bool is_right {col_idx == right_idx};
+            if (is_left && is_right) {
+                merged.push_back(list[list_idx++]);
+                merged.back().add_kmer(skmer_enumeration, m_manip, column[col_idx], column_pos);
+                merged.back().last_id = column[col_idx++];
+                load_column();
+                break;
             }
+            if (is_left || (!is_right && col_value < list[list_idx].skmer.m_pair)) emit_column();
+            else emit_list();
         }
     }
-
-    // Every list element passed through below is NOT extended at column_pos, so it is closed, as in
-    // CASE C / CASE D above. Leaving it expandable is a bug: one raw super-k-mer contributes k-mers to
-    // several columns under the SAME enumeration id, so a later column's overlap whose left id is
-    // that id would match this stale record (is_left compares last_id only) before the record that
-    // really ends at the left column, extend it past a gap and leave it at a list position that is no
-    // longer sorted for its new columns. The k-mer set stays exact, but the per-column sorted
-    // invariant breaks, so set-op merges miss shared k-mers (seen on ocean k=63 --buckets 262144).
-    // Handle remaining elements when overlaps are exhausted but both lists have elements
+    // No overlap left: plain merge, then the rest of either side
     while (list_idx < list.size() && col_idx < column.size()) {
-        assert(column[col_idx] < skmer_enumeration.size());
-        auto col_skmer = m_manip.get_skmer_of_kmer(
-            skmer_enumeration[column[col_idx]], column_pos);
-
-        if (list[list_idx].skmer <= col_skmer) {
-            list[list_idx].expandable = false;
-            merged.push_back(std::move(list[list_idx]));
-            list_idx++;
-        } else {
-            merged.emplace_back(
-                col_skmer.m_pair,
-                col_skmer.m_pref_size,
-                col_skmer.m_suff_size,
-                column[col_idx]
-            );
-            col_idx++;
-        }
+        if (list[list_idx].skmer.m_pair <= col_value) emit_list();
+        else emit_column();
     }
-
-    // Append any remaining column elements
-    while (col_idx < column.size()) {
-        assert(column[col_idx] < skmer_enumeration.size());
-        auto skmer = m_manip.get_skmer_of_kmer(skmer_enumeration[column[col_idx]], column_pos);
-        merged.emplace_back(
-            skmer.m_pair,
-            skmer.m_pref_size,
-            skmer.m_suff_size,
-            column[col_idx]
-        );
-        col_idx++;
-    }
-
-    // Append any remaining list elements (not extended at column_pos either: close them)
-    while (list_idx < list.size()) {
-        list[list_idx].expandable = false;
-        merged.push_back(std::move(list[list_idx]));
-        list_idx++;
-    }
+    while (col_idx < column.size()) emit_column();
+    while (list_idx < list.size()) emit_list();
 
     // Hand the merged result back to the caller and keep the now-stale `list`
     // storage as the scratch buffer for the next column.

@@ -6,6 +6,7 @@
 #include <bit>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <assert.h>
 #include <io/wide_int.hpp>
 
@@ -55,19 +56,9 @@ public:
     {}
     Skmer(const pair& value, uint16_t prefix_size, uint16_t suffix_size) : m_pair(value), m_pref_size(prefix_size), m_suff_size(suffix_size)
     {}
-    Skmer(const Skmer& other) : m_pair(other.m_pair), m_pref_size(other.m_pref_size), m_suff_size(other.m_suff_size)
-    {}
-    Skmer(const Skmer&& other) : m_pair(other.m_pair), m_pref_size(other.m_pref_size), m_suff_size(other.m_suff_size)
-    {}
-
-    Skmer<kuint>& operator= (const Skmer<kuint>& other)
-    { m_pair = other.m_pair; m_pref_size = other.m_pref_size; m_suff_size = other.m_suff_size; return *this; }
 
     Skmer<kuint>& operator= (const pair& value)
     { m_pair = value; return *this; }
-
-    Skmer<kuint>& operator= (Skmer<kuint>&& other)
-    { m_pair = other.m_pair; m_pref_size = other.m_pref_size; m_suff_size = other.m_suff_size; return *this; }
 
     bool operator<(const Skmer<kuint>& other) const
     {
@@ -107,16 +98,6 @@ public:
         pair(const kuint& less_significant, const kuint& most_significant)
                                         : m_value({less_significant, most_significant})
         {}
-        pair(const pair& other) : m_value({other.m_value[0], other.m_value[1]})
-        {}
-
-        pair& operator= (const pair& other)
-        {
-            m_value[0] = other.m_value[0];
-            m_value[1] = other.m_value[1];
-
-            return *this;
-        }
 
         bool operator<(const pair& other) const
         {
@@ -704,18 +685,28 @@ public:
      * without the reverse strand, which reverse_lanes() gives whenever it is needed. m_rev is not updated.
      * @return the forward super-k-mer
      **/
-    inline const kpair& roll_forward(const kuint nucl)
+    inline kpair roll_forward(const kuint nucl)
     {
-        m_fwd_prefix_buff >>= 4;
-        const kuint central_nucl {static_cast<kuint>((m_fwd_suffix_buff.m_value[m_cA_word] >> m_cA_off) & kuint{0b11})};
-        m_fwd_prefix_buff.m_value[m_cB_word] |= static_cast<kuint>(central_nucl << m_cB_off);
+        // On locals (hence no run-time word index), written back whole: reading back a pair just
+        // written word by word stalls. In place at 256 bits, where they do not fit registers anyway.
+        using work_pair = std::conditional_t<(sizeof(kuint) > 16), kpair&, kpair>;
+        work_pair suffix {m_fwd_suffix_buff};
+        const kuint central_word {m_cA_word == 0 ? suffix.m_value[0] : suffix.m_value[1]};
+        const kuint central_nucl {static_cast<kuint>(((central_word >> m_cA_off) & kuint{0b11}) << m_cB_off)};
+        work_pair prefix {m_fwd_prefix_buff};
+        prefix >>= 4;
+        if (m_cB_word == 0) prefix.m_value[0] |= central_nucl;
+        else                prefix.m_value[1] |= central_nucl;
+        m_fwd_prefix_buff = prefix;
 
-        m_fwd_suffix_buff <<= 4;
-        m_fwd_suffix_buff |= nucl << 2;
-        m_fwd_suffix_buff &= m_mask;
+        suffix <<= 4;
+        suffix |= static_cast<kuint>(nucl << 2);
+        suffix &= m_mask;
+        m_fwd_suffix_buff = suffix;
 
-        m_fwd.m_pair = m_fwd_prefix_buff | m_fwd_suffix_buff;
-        return m_fwd.m_pair;
+        const kpair forward {prefix | suffix};
+        m_fwd.m_pair = forward;
+        return forward;
     }
 
     inline Skmer<kuint>& add_empty_nucleotide()
@@ -1440,6 +1431,12 @@ public:
     inline const kpair& kmer_mask(const uint64_t kmer_pos) const
     {
         return kmer_masks[kmer_pos];
+    }
+
+    /** The positions a k-mer of column `kmer_pos` leaves empty in a super-k-mer (set to 1s there). **/
+    inline kpair absent_mask(const uint64_t kmer_pos) const
+    {
+        return ~kmer_masks[kmer_pos] & m_mask;
     }
 
     // ---- pair/size accessors for split (SoA) payloads -------------------------------------------

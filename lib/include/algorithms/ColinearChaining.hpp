@@ -51,6 +51,7 @@ std::vector<overlap> colinear_chaining(std::vector<overlap>::iterator begin, std
 struct GreedyScratch {
     std::vector<size_t> parent;
     std::vector<size_t> tail;
+    std::vector<uint64_t> tail_second;   // begin[tail[l]].second, contiguous for the binary search
 };
 
 /** greedy_chaining writing into `out` (cleared first) and reusing `scr`'s buffers. Identical
@@ -67,16 +68,21 @@ inline void greedy_chaining_into(std::vector<overlap>::iterator begin,
     };
     if (!std::is_sorted(begin, end, chain_less))
         std::sort(begin, end, chain_less);
-    scr.parent.assign(n, SIZE_MAX);
-    scr.tail.clear();
     std::vector<size_t>& parent = scr.parent;
     std::vector<size_t>& tail = scr.tail;
+    std::vector<uint64_t>& tail_second = scr.tail_second;
+    parent.resize(n);
+    tail.clear();
+    tail_second.clear();
     for (size_t i = 0; i < n; ++i) {
         const uint64_t s = begin[i].second;
-        size_t lo = 0, hi = tail.size();
-        while (lo < hi) { const size_t mid = (lo + hi) / 2; if (begin[tail[mid]].second < s) lo = mid + 1; else hi = mid; }
-        if (lo > 0) parent[i] = tail[lo - 1];
-        if (lo == tail.size()) tail.push_back(i); else tail[lo] = i;
+        // Both columns are sorted, so most overlaps just extend the longest chain.
+        size_t lo = tail.size();
+        if (lo > 0 && tail_second.back() >= s)
+            lo = static_cast<size_t>(std::lower_bound(tail_second.begin(), tail_second.end(), s) - tail_second.begin());
+        parent[i] = lo > 0 ? tail[lo - 1] : SIZE_MAX;
+        if (lo == tail.size()) { tail.push_back(i); tail_second.push_back(s); }
+        else                   { tail[lo] = i; tail_second[lo] = s; }
     }
     out.reserve(tail.size());
     for (size_t cur = tail.back(); ; cur = parent[cur]) {
@@ -90,36 +96,9 @@ inline void greedy_chaining_into(std::vector<overlap>::iterator begin,
 inline std::vector<overlap> greedy_chaining(std::vector<overlap>::iterator begin,
                                             std::vector<overlap>::iterator end)
 {
-    const size_t n = static_cast<size_t>(end - begin);
-    if (n == 0) return {};
-    // (first asc, second desc): same-first overlaps then have descending second, so the strictly
-    // increasing LIS on second can never chain two overlaps that share a first coordinate.
-    // get_candidate_overlaps' hash join already emits candidates in exactly this order (outer left
-    // index ascending; matching rights walked head-first down the chain, i.e. descending), so the
-    // sort is usually a no-op — guard it with an O(n) is_sorted check (the result is identical; this
-    // only skips an already-ordered O(n log n) sort, the dominant remaining recompaction cost).
-    auto chain_less = [](const overlap& a, const overlap& b) {
-        return a.first != b.first ? a.first < b.first : a.second > b.second;
-    };
-    if (!std::is_sorted(begin, end, chain_less))
-        std::sort(begin, end, chain_less);
-    std::vector<size_t> parent(n, SIZE_MAX);
-    std::vector<size_t> tail;   // tail[L] = element index = current minimal tail of a length-(L+1) chain
-    for (size_t i = 0; i < n; ++i) {
-        const uint64_t s = begin[i].second;
-        // first pile whose tail's second >= s (strictly increasing => lower_bound on second)
-        size_t lo = 0, hi = tail.size();
-        while (lo < hi) { const size_t mid = (lo + hi) / 2; if (begin[tail[mid]].second < s) lo = mid + 1; else hi = mid; }
-        if (lo > 0) parent[i] = tail[lo - 1];
-        if (lo == tail.size()) tail.push_back(i); else tail[lo] = i;
-    }
     std::vector<overlap> chain;
-    chain.reserve(tail.size());
-    for (size_t cur = tail.back(); ; cur = parent[cur]) {
-        chain.push_back(begin[cur]);
-        if (parent[cur] == SIZE_MAX) break;
-    }
-    std::reverse(chain.begin(), chain.end());   // backtracked tail->head => restore ascending order
+    GreedyScratch scratch;
+    greedy_chaining_into(begin, end, chain, scratch);
     return chain;
 }
 

@@ -577,7 +577,7 @@ public:
                                        : m_manip.reverse_strand(forward, left_missing(ptr), right_missing(ptr));
         }
 
-        // φ-rank of the canonical minimizer of that window
+        // phi-rank of the canonical minimizer of that window
         kuint canonical_rank(const kpair& forward, const uint64_t ptr) const
         {
             const kuint mini {m_manip.minimizer(forward)};
