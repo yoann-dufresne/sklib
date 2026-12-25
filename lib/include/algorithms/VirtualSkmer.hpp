@@ -585,6 +585,7 @@ inline std::vector<uint8_t> search_kmers_in_span(
     return search_kmers_in_span<kuint>(manip, SkmerAos<kuint>{list, list_size}, query, span_lo, span_hi);
 }
 
+namespace detail {
 // Enumerate super-k-mers from a file and query them against `list` one after another, flushing the
 // results in bounded groups to keep memory flat.
 template<typename kuint, typename List>
@@ -604,6 +605,8 @@ inline void query_file(List& list, SkmerManipulator<kuint>& manip, const std::st
     if (!buffer.empty())
         km::sortedlist::util::print_query_results(list.query_skmer_batch(buffer), os);
 }
+
+} // namespace detail
 
 // VIRTUAL SUPERKMER CLASS
 template<typename kuint>
@@ -788,7 +791,7 @@ class SortedVirtualSkmerList {
     }
 
     void query(const std::string filename, std::ostream& os = std::cout) {
-        query_file(*this, m_manip, filename, os);
+        detail::query_file(*this, m_manip, filename, os);
     }
 
     void add_list(std::vector<Skmer<kuint>>&  list){
@@ -1140,54 +1143,6 @@ class SortedVirtualSkmerList {
 }; // end of my class
 
 
-// Minimal, width-agnostic view of a list-file header. Lets the CLI/query side read k/m and the
-// record width before instantiating a width-specific reader (the templates can't be chosen until
-// the width is known).
-struct ListHeaderInfo {
-    uint64_t k {0};
-    uint64_t m {0};
-    uint64_t count {0};
-    uint64_t n_buckets {1};
-    uint64_t store_width_bytes {8};
-    uint64_t quotient_bits {0};
-};
-
-// Reads the fixed-size part of the header, leaving `in` at the bucket directory. Legacy formats are
-// rejected (rebuild required).
-inline ListHeaderInfo read_list_header(std::istream& in, const std::string& filename) {
-    if (in.fail())
-        throw std::runtime_error("Error opening file for reading: " + filename);
-
-    const auto read_u64 = [&in] {
-        uint64_t value {0};
-        in.read(reinterpret_cast<char*>(&value), sizeof(value));
-        return value;
-    };
-    const uint64_t magic {read_u64()};
-    if (in.fail())
-        throw std::runtime_error("Error reading magic number from file: " + filename);
-    km::sortedlist::util::require_v6_or_throw(magic, filename);
-
-    // Braced initialization evaluates left to right, i.e. in file order.
-    const ListHeaderInfo info{read_u64(), read_u64(), read_u64(), read_u64(), read_u64(), read_u64()};
-    if (in.fail())
-        throw std::runtime_error("Error reading header from file: " + filename);
-    return info;
-}
-
-inline ListHeaderInfo read_list_header(const std::string& filename) {
-    std::ifstream in(filename, std::ios::binary);
-    return read_list_header(in, filename);
-}
-
-// Reject a file whose records are not `width` bytes per integer.
-inline void require_store_width(const ListHeaderInfo& info, uint64_t width) {
-    if (info.store_width_bytes != width)
-        throw std::runtime_error("Record width mismatch: file stores " + std::to_string(info.store_width_bytes) +
-                                 "-byte skmers but the reader was instantiated for " + std::to_string(width));
-}
-
-
 // VIRTUAL SUPERKMER LIST SERIALIZER
 template<typename kuint>
 class VirtualSkmerSerializer {
@@ -1276,20 +1231,6 @@ public:
         }
     }
 
-    // Read back `n` records of a payload written by serialize_payload, starting at byte `offset`.
-    // Returns false on a read error.
-    static bool read_payload(std::istream& in, std::streamoff offset, uint64_t n,
-                             std::vector<typename Skmer<kuint>::pair>& pairs, std::vector<uint8_t>& sizes) {
-        pairs.resize(n);
-        sizes.resize(2 * n);
-        if (n == 0) return true;
-        in.clear();                                  // drop any EOF/fail flag from a previous read
-        in.seekg(offset, std::ios::beg);
-        in.read(reinterpret_cast<char*>(pairs.data()), static_cast<std::streamsize>(n * 2 * sizeof(kuint)));
-        in.read(reinterpret_cast<char*>(sizes.data()), static_cast<std::streamsize>(2 * n));
-        return !in.fail();
-    }
-
     static void patch_count(std::ofstream& out, uint64_t total) {
         out.seekp(COUNT_OFFSET, std::ios::beg);
         out.write(reinterpret_cast<const char*>(&total), sizeof(uint64_t));
@@ -1371,26 +1312,85 @@ public:
      */
     static SortedVirtualSkmerList<kuint> load(const std::string& filename) {
         std::ifstream inFile(filename, std::ios::binary);
-        const ListHeaderInfo info {read_list_header(inFile, filename)};
-        require_store_width(info, sizeof(kuint));
-        // load() returns one concatenated globally-sorted list (it ignores the bucket directory), which
-        // only holds for a non-quotiented file (b==0); a quotiented list must be queried per-bucket.
-        if (info.quotient_bits != 0)
-            throw std::runtime_error("load() cannot read a quotiented list (b=" + std::to_string(info.quotient_bits) +
-                                     ") as one global list; query it via BucketedSkmerListReader");
 
-        // This legacy whole-list path keeps the in-RAM AoS representation of SortedVirtualSkmerList.
-        std::vector<typename Skmer<kuint>::pair> pairs;
-        std::vector<uint8_t> sizes;
-        if (!read_payload(inFile, header_bytes(info.n_buckets), info.count, pairs, sizes))
+        if (inFile.fail()) {
+            throw std::runtime_error("Error opening file for reading: " + filename);
+        }
+
+        // Read and check read_endianess_int
+        uint64_t read_endianess_int;
+        inFile.read(reinterpret_cast<char*>(&read_endianess_int), sizeof(uint64_t));
+
+        if (inFile.fail()) {
+            throw std::runtime_error("Error reading magic number from file: " + filename);
+        }
+
+        // Only VSKMER_5 is accepted (ψ-permuted layout). load() returns the whole concatenated
+        // list (it ignores the bucket directory); the lazy per-bucket reader lives in
+        // BucketedSkmerListReader. Legacy V2/V3/V4 are rejected (rebuild required).
+        km::sortedlist::util::require_v6_or_throw(read_endianess_int, filename);
+
+        uint64_t file_k, file_m;
+        inFile.read(reinterpret_cast<char*>(&file_k), sizeof(uint64_t));
+        inFile.read(reinterpret_cast<char*>(&file_m), sizeof(uint64_t));
+
+        if (inFile.fail()) {
+            throw std::runtime_error("Error reading k and m values from file: " + filename);
+        }
+
+        SortedVirtualSkmerList<kuint> m_virtual_skmer_list(file_k, file_m);
+
+        uint64_t count;
+        inFile.read(reinterpret_cast<char*>(&count), sizeof(uint64_t));
+
+        if (inFile.fail()) {
+            throw std::runtime_error("Error reading count from file: " + filename);
+        }
+
+        {
+            // Skip n_buckets + width/quotient + the per-bucket directory; we read the full payload
+            // below. load() returns one concatenated globally-sorted list, which only holds for a
+            // non-quotiented file (b==0); a quotiented list must be queried per-bucket.
+            uint64_t n_buckets, store_width, quotient_bits;
+            inFile.read(reinterpret_cast<char*>(&n_buckets), sizeof(uint64_t));
+            inFile.read(reinterpret_cast<char*>(&store_width), sizeof(uint64_t));
+            inFile.read(reinterpret_cast<char*>(&quotient_bits), sizeof(uint64_t));
+            if (inFile.fail())
+                throw std::runtime_error("Error reading V5 header from file: " + filename);
+            if (store_width != sizeof(kuint))
+                throw std::runtime_error("Record width mismatch: file stores " + std::to_string(store_width) +
+                                         "-byte skmers but load() was instantiated for " + std::to_string(sizeof(kuint)));
+            if (quotient_bits != 0)
+                throw std::runtime_error("load() cannot read a quotiented list (b=" + std::to_string(quotient_bits) +
+                                         ") as one global list; query it via BucketedSkmerListReader");
+            inFile.seekg(static_cast<std::streamoff>(n_buckets) * static_cast<std::streamoff>(sizeof(BucketDirEntry)),
+                         std::ios::cur);
+        }
+
+        // Read the split payload back into AoS records (this legacy whole-list path keeps the
+        // in-RAM SortedVirtualSkmerList representation).
+        {
+            std::vector<typename Skmer<kuint>::pair> pairs(count);
+            std::vector<uint8_t> sizes(2 * count);
+            if (count) {
+                inFile.read(reinterpret_cast<char*>(pairs.data()),
+                            static_cast<std::streamsize>(count * 2 * sizeof(kuint)));
+                inFile.read(reinterpret_cast<char*>(sizes.data()),
+                            static_cast<std::streamsize>(2 * count));
+            }
+            m_virtual_skmer_list.m_skmer_list.resize(count);
+            for (uint64_t i {0}; i < count; ++i)
+                m_virtual_skmer_list.m_skmer_list[i] =
+                    Skmer<kuint>(pairs[i], sizes[2 * i], sizes[2 * i + 1]);
+        }
+
+        if (inFile.fail()) {
             throw std::runtime_error("Error reading virtual skmer data from file: " + filename);
-        SortedVirtualSkmerList<kuint> list(info.k, info.m);
-        list.m_skmer_list.reserve(info.count);
-        for (uint64_t i {0}; i < info.count; ++i)
-            list.m_skmer_list.emplace_back(pairs[i], sizes[2 * i], sizes[2 * i + 1]);
-        return list;
-    }
+        }
 
+        inFile.close();
+        return m_virtual_skmer_list;
+    }
 private:
     static void write_header_fields(std::ofstream& out, uint64_t k, uint64_t m, uint64_t count,
                                     uint64_t n_buckets, uint64_t store_width, uint64_t quotient_bits) {
@@ -1412,17 +1412,46 @@ class BucketedSkmerListReader {
 public:
     static BucketedSkmerListReader open(const std::string& filename) {
         std::ifstream in(filename, std::ios::binary);
-        const ListHeaderInfo info {read_list_header(in, filename)};
-        require_store_width(info, sizeof(kuint));
-
-        std::vector<BucketDirEntry> dir(info.n_buckets);
-        in.read(reinterpret_cast<char*>(dir.data()),
-                static_cast<std::streamsize>(info.n_buckets * sizeof(BucketDirEntry)));
         if (in.fail())
-            throw std::runtime_error("Error reading bucket directory from file: " + filename);
+            throw std::runtime_error("Error opening file for reading: " + filename);
 
-        BucketedSkmerListReader reader(info.k, info.m, info.quotient_bits, std::move(in), std::move(dir),
-                                       VirtualSkmerSerializer<kuint>::header_bytes(info.n_buckets));
+        uint64_t magic;
+        in.read(reinterpret_cast<char*>(&magic), sizeof(uint64_t));
+        if (in.fail())
+            throw std::runtime_error("Error reading magic number from file: " + filename);
+
+        km::sortedlist::util::require_v6_or_throw(magic, filename);
+
+        uint64_t file_k, file_m, count;
+        in.read(reinterpret_cast<char*>(&file_k), sizeof(uint64_t));
+        in.read(reinterpret_cast<char*>(&file_m), sizeof(uint64_t));
+        in.read(reinterpret_cast<char*>(&count), sizeof(uint64_t));
+        if (in.fail())
+            throw std::runtime_error("Error reading header from file: " + filename);
+
+        std::vector<BucketDirEntry> dir;
+        std::streamoff payload_start;
+        uint64_t quotient_bits = 0;
+        {
+            uint64_t n_buckets, store_width;
+            in.read(reinterpret_cast<char*>(&n_buckets), sizeof(uint64_t));
+            in.read(reinterpret_cast<char*>(&store_width), sizeof(uint64_t));
+            in.read(reinterpret_cast<char*>(&quotient_bits), sizeof(uint64_t));
+            if (in.fail())
+                throw std::runtime_error("Error reading V5 header from file: " + filename);
+            if (store_width != sizeof(kuint))
+                throw std::runtime_error("Record width mismatch: file stores " + std::to_string(store_width) +
+                                         "-byte skmers but the reader was instantiated for " + std::to_string(sizeof(kuint)));
+            dir.resize(n_buckets);
+            if (n_buckets)
+                in.read(reinterpret_cast<char*>(dir.data()),
+                        static_cast<std::streamsize>(n_buckets * sizeof(BucketDirEntry)));
+            if (in.fail())
+                throw std::runtime_error("Error reading bucket directory from file: " + filename);
+            payload_start = VirtualSkmerSerializer<kuint>::header_bytes(n_buckets);
+        }
+
+        BucketedSkmerListReader reader(file_k, file_m, quotient_bits, std::move(in), std::move(dir), payload_start);
         reader.m_path = filename;   // remembered so set-ops can open private per-worker read handles
         return reader;
     }
@@ -1538,7 +1567,7 @@ public:
     }
 
     void query(const std::string& filename, std::ostream& os = std::cout) {
-        query_file(*this, m_manip, filename, os);
+        detail::query_file(*this, m_manip, filename, os);
     }
 
 private:
@@ -1583,9 +1612,19 @@ private:
             return span_of(b);
         std::lock_guard<std::mutex> lock(*m_load_mtx);
         if (!m_loaded[b].load(std::memory_order_relaxed)) {
-            if (!VirtualSkmerSerializer<kuint>::read_payload(m_in, m_byte_offset[b], m_count[b],
-                                                             m_cache_pairs[b], m_cache_sizes[b]))
-                throw std::runtime_error("Error reading bucket payload from sorted skmer list");
+            const uint64_t n {m_count[b]};
+            m_cache_pairs[b].resize(n);
+            m_cache_sizes[b].resize(2 * n);
+            if (n) {
+                m_in.clear(); // drop any EOF/fail flag from a previous read
+                m_in.seekg(m_byte_offset[b], std::ios::beg);
+                m_in.read(reinterpret_cast<char*>(m_cache_pairs[b].data()),
+                          static_cast<std::streamsize>(n * 2 * sizeof(kuint)));
+                m_in.read(reinterpret_cast<char*>(m_cache_sizes[b].data()),
+                          static_cast<std::streamsize>(2 * n));
+                if (m_in.fail())
+                    throw std::runtime_error("Error reading bucket payload from sorted skmer list");
+            }
             build_prefix_table(b);
             m_loaded[b].store(1, std::memory_order_release);
         }
@@ -1679,6 +1718,44 @@ private:
     std::unique_ptr<std::atomic<uint8_t>[]> m_loaded;
     std::unique_ptr<std::mutex> m_load_mtx; // serializes the first disk load of each bucket
 };
+
+
+// Minimal, width-agnostic view of a list-file header. Lets the CLI/query side read k/m and the
+// record width before instantiating a width-specific reader (the templates can't be chosen until
+// the width is known). V2/V3 files report store_width_bytes = 8 and quotient_bits = 0.
+struct ListHeaderInfo {
+    uint64_t k {0};
+    uint64_t m {0};
+    uint64_t count {0};
+    uint64_t n_buckets {1};
+    uint64_t store_width_bytes {8};
+    uint64_t quotient_bits {0};
+};
+
+inline ListHeaderInfo read_list_header(const std::string& filename) {
+    std::ifstream in(filename, std::ios::binary);
+    if (in.fail())
+        throw std::runtime_error("Error opening file for reading: " + filename);
+
+    uint64_t magic;
+    in.read(reinterpret_cast<char*>(&magic), sizeof(uint64_t));
+    if (in.fail())
+        throw std::runtime_error("Error reading magic number from file: " + filename);
+
+    km::sortedlist::util::require_v6_or_throw(magic, filename);
+
+    ListHeaderInfo info{};
+    in.read(reinterpret_cast<char*>(&info.k), sizeof(uint64_t));
+    in.read(reinterpret_cast<char*>(&info.m), sizeof(uint64_t));
+    in.read(reinterpret_cast<char*>(&info.count), sizeof(uint64_t));
+    in.read(reinterpret_cast<char*>(&info.n_buckets), sizeof(uint64_t));
+    in.read(reinterpret_cast<char*>(&info.store_width_bytes), sizeof(uint64_t));
+    in.read(reinterpret_cast<char*>(&info.quotient_bits), sizeof(uint64_t));
+    if (in.fail())
+        throw std::runtime_error("Error reading header from file: " + filename);
+    return info;
+}
+
 
 } // namespace sortedlist
 } // namespace km
