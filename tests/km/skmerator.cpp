@@ -399,3 +399,25 @@ TEST(Skmerator, file_skips_short_sequences)
     for (uint64_t i{0} ; i<expected.size() ; i++)
         ASSERT_TRUE(file_manip.skmer_equals(expected[i], file_skmers[i]));
 }
+TEST(Skmerator, NarrowWordMatchesFullWidth)
+{
+    std::string seq{"ACGTTCGATGTCCAAAAATTTT"};
+    km::SkmerManipulator<uint16_t> narrow{9, 2};
+    km::SkmerManipulator<uint32_t> wide{9, 2};
+    km::SeqSkmerator<uint16_t> a{narrow, seq};
+    km::SeqSkmerator<uint32_t> b{wide, seq};
+    auto it = a.begin();
+    for (const auto& sk : b) {
+        ASSERT_TRUE(it != a.end());
+        const auto x = *it;
+        EXPECT_EQ(x.m_pair.m_value[0] | (uint32_t{x.m_pair.m_value[1]} << 16), sk.m_pair.m_value[0]);
+        EXPECT_EQ(x.m_pref_size, sk.m_pref_size);
+        EXPECT_EQ(x.m_suff_size, sk.m_suff_size);
+        ++it;
+    }
+    EXPECT_FALSE(it != a.end());
+    // Prefix mismatch in the upper word, suffix mismatch in the lower word.
+    const auto [lo, hi] = narrow.equal_columns({4, 1});
+    EXPECT_EQ(lo, 5u);
+    EXPECT_EQ(hi, 6u);
+}

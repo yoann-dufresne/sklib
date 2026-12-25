@@ -1885,7 +1885,7 @@ private:
 
     // The 64 most significant bits of a stored record (all of them when it is narrower).
     uint64_t top_word(const typename Skmer<kuint>::pair& p) const {
-        if constexpr (sizeof(kuint) == 4) return (static_cast<uint64_t>(p.m_value[1]) << 32) | p.m_value[0];
+        if constexpr (sizeof(kuint) <= 4) return (static_cast<uint64_t>(p.m_value[1]) << (8 * sizeof(kuint))) | p.m_value[0];
         else return static_cast<uint64_t>((p >> m_top_shift).m_value[0]);
     }
 

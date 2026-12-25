@@ -536,7 +536,7 @@ public:
 
         // Per-nibble RC patterns: 0x1 in every nibble, scaled to 0x3 / 0xC / 0xA (each fits a nibble,
         // so the multiply never carries across nibbles).
-        const kuint ones_nibble {static_cast<kuint>((~static_cast<kuint>(0)) / static_cast<kuint>(0xF))};
+        const kuint ones_nibble {static_cast<kuint>(static_cast<kuint>(~kuint{0}) / kuint{0xF})};
         m_rc_lo    = static_cast<kuint>(ones_nibble * static_cast<kuint>(0x3));
         m_rc_hi    = static_cast<kuint>(ones_nibble * static_cast<kuint>(0xC));
         m_rc_compl = static_cast<kuint>(ones_nibble * static_cast<kuint>(0xA));
@@ -1479,8 +1479,8 @@ public:
 
     /** 1 + index of the highest set bit of the two-word integer (lo, hi), or 0 when it is null. **/
     static uint64_t bit_width_of(const kuint lo, const kuint hi) {
-        if constexpr (sizeof(kuint) == 4)
-            return std::bit_width((static_cast<uint64_t>(hi) << 32) | lo);
+        if constexpr (sizeof(kuint) <= 4)
+            return std::bit_width((static_cast<uint64_t>(hi) << (8 * sizeof(kuint))) | lo);
         else {
             constexpr uint64_t limbs {sizeof(kuint) / 8};
             for (uint64_t w {2 * limbs}; w-- > 0; ) {
