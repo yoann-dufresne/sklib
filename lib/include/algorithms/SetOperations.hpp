@@ -23,7 +23,8 @@
 #include <algorithms/Parallel.hpp>
 #include <algorithms/VirtualSkmer.hpp>
 
-// Set operations (intersection, union, difference) over two sorted super-k-mer lists.
+// Set operations (intersection, union, difference, symmetric difference) over two sorted
+// super-k-mer lists.
 //
 // The atomic element of an operation is a *k-mer*, stored as (column, interleaved value) where the
 // column is the minimizer's position inside the k-mer (0 .. k-m). Each k-mer has exactly one column,
@@ -727,6 +728,8 @@ inline uint64_t materialize_setop(BucketedSkmerListReader<store>& A, BucketedSkm
 }
 
 // ---- public named operations (return the result k-mer count) ----
+// They write the result as a new list at `out`, which must not be the path of A or B (the input
+// would be destroyed). They and the *_size functions throw if k, m or the bucket layouts differ.
 template<typename store>
 inline uint64_t intersection(BucketedSkmerListReader<store>& A, BucketedSkmerListReader<store>& B, const std::string& out, bool no_compact = false, unsigned nthreads = 8) {
     return materialize_setop<store>(A, B, out, /*inter*/ true, /*only_a*/ false, /*only_b*/ false, no_compact, nthreads);

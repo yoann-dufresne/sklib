@@ -30,16 +30,18 @@ namespace sortedlist
 
 // Parameters driving the construction of a sorted super-k-mer list. This is the
 // algorithmic contract, free of any CLI/option dependency: the caller resolves
-// paths and budgets and hands over plain values.
+// paths and budgets and hands over plain values. Nothing is validated here: the caller
+// must ensure k >= 2 and 1 <= m <= k.
 struct SortedListBuildParams {
     uint64_t k = 0;
     uint64_t m = 0;
-    std::string input_path;        // resolved (/dev/stdin if none)
+    std::string input_path;        // FASTA/FASTQ, plain or gzip (/dev/stdin if none). Not checked:
+                                   // a missing file yields an empty list.
     std::string output_path;       // resolved (/dev/stdout if none)
-    bool ascii = false;
-    uint64_t buckets = 4096;
+    bool ascii = false;            // readable text output, which the list reader cannot open
+    uint64_t buckets = 4096;       // rounded down to a power of two
     uint64_t max_ram_bytes = 0;    // 0 => no adaptive bucketing
-    bool has_output_file = false;  // gates the bucketed (seekable regular file) path
+    bool has_output_file = false;  // set it for a regular output file: enables the bucketed build
     std::string tmp_dir;           // empty => next to the output file
     unsigned int n_threads = 1;    // phase-2 (per-bucket compaction) worker threads; 1 => sequential
 };
@@ -574,7 +576,13 @@ inline uint64_t quotient_bits_for(const SortedListBuildParams& params) {
     return effective_bucket_bits(params.m, params.buckets);
 }
 
-// Dispatch to the right construction path. Bucketing needs a seekable regular
+// Build the list described by `params` and write it to params.output_path.
+// `gen` must be the type of select_generation_width_bytes(k, m) bytes, `store` that of
+// select_width_bytes(2 * (2k - m) - quotient_bits), with quotient_bits = quotient_bits_for(params)
+// (see dispatch_width_bytes). I/O errors are not all reported: neither a missing input nor an
+// unwritable output path throws.
+//
+// Bucketing needs a seekable regular
 // file (to patch the header count) and the raw binary layout; ASCII output and
 // stdout fall back to the all-in-RAM path. `gen` is the generation/work width;
 // `store` is the (possibly narrower) record width; `quotient_bits` are dropped from

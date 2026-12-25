@@ -16,6 +16,9 @@
 // __uint128_t / kuint256 (pair capacities 64 / 128 / 256 / 512 bits) and pick,
 // per requested k/m/b, the smallest type that fits. dispatch_width_bytes() turns
 // the chosen byte width back into a concrete template instantiation at the call site.
+//
+// Resulting limits on the parameters: 2k - m <= 256 and m <= 128 (select_generation_width_bytes
+// throws std::runtime_error beyond them).
 
 namespace km
 {

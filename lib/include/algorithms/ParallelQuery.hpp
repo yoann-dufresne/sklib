@@ -1,22 +1,18 @@
 #ifndef SKLIB_PARALLEL_QUERY_HPP
 #define SKLIB_PARALLEL_QUERY_HPP
 
-// Multithreaded file-query for a bucketed sorted skmer list. A single producer thread reads the
-// input and chunks the canonical super-k-mers into fixed-size, input-order batches; (n_threads - 1)
-// consumer threads query those batches concurrently against a shared BucketedSkmerListReader and
-// format each batch's results into one string; results are written to `os` in input order on the
-// calling thread. Output is byte-identical to the sequential BucketedSkmerListReader::query().
+// File queries against a bucketed sorted skmer list: parallel_query() and sequential_query().
 //
-// Concurrency model (std-library only, no external deps):
-//   producer ──push──▶ bounded WorkQueue (FIFO, input-order batches) ──pop──▶ N consumers
-//   consumers ─query_into(reused buf)+format(one string/batch)─▶ put(seq) ─▶ OrderedSink ──▶ os
+// Output format, the same for both: one line per query super-k-mer (a run of consecutive k-mers
+// sharing a minimizer), holding one comma-separated 0/1 per k-mer. Lines follow the input order and
+// carry no sequence name or boundary. WARNING: within a line the values follow the orientation in
+// which the super-k-mer is stored, which may be the reverse of the query's: count them, do not map
+// them back to positions.
 //
-// Batches are contiguous input ranges tagged with a sequence number, so the sink reorders by batch
-// (a few thousand entries) instead of per query, and each consumer reuses one result buffer and one
-// output string per batch — keeping per-query heap allocations out of the hot path. The reader is
-// shared: query_into()/bucket_of_phi_min() are thread-safe (each bucket is loaded once under a lock,
-// hits are lock-free), so consumers never re-read a bucket. The producer parses at the full `gen`
-// width and down-converts each query to the stored `store` width before handing it off.
+// parallel_query() (std-library only): the calling thread slices the input into work items (runs of
+// whole records, or chunks of a long one); n_threads workers parse and query them against a shared
+// BucketedSkmerListReader, and the calling thread then writes the texts in input order. The output
+// is byte-identical to sequential_query(). Each bucket is loaded once, under a lock.
 
 #include <cstdint>
 #include <cstdlib>

@@ -20,8 +20,8 @@ endif()
 set(CMAKE_CXX_STANDARD 23)
 
 # The widest packed-integer backend (kuint256) is `unsigned _BitInt(256)`, used to index large k-mers
-# (2*(2k-m) up to 512 bits). C++ _BitInt(256) needs Clang >= 16 or GCC >= 15 (GCC <= 14 supports
-# _BitInt only in C). Probe the actual compiler and fail configuration early with clear guidance
+# (2*(2k-m) up to 512 bits). C++ _BitInt(256) needs Clang >= 16: GCC (checked up to 16.2) supports
+# _BitInt only in C. Probe the actual compiler and fail configuration early with clear guidance
 # rather than letting a stale compiler hit a cryptic parse error in the headers.
 include(CheckCXXSourceCompiles)
 set(CMAKE_REQUIRED_FLAGS "-std=c++23")
@@ -31,10 +31,11 @@ check_cxx_source_compiles(
 unset(CMAKE_REQUIRED_FLAGS)
 if(NOT SKLIB_HAS_BITINT256)
   message(FATAL_ERROR
-    "sklib needs C++ _BitInt(256) support (Clang >= 16 or GCC >= 15) for its 256-bit k-mer backend, "
-    "but ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} lacks it (note: g++ <= 14 supports "
-    "_BitInt only in C, not C++). On Ubuntu 24.04 install Clang and re-run cmake with it, e.g. "
-    "`apt install clang-18` then -DCMAKE_CXX_COMPILER=clang++-18.")
+    "sklib needs C++ _BitInt(256) support (Clang >= 16) for its 256-bit k-mer backend, but "
+    "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} lacks it (note: GCC supports _BitInt only "
+    "in C, not C++). Install Clang and re-run cmake in an empty build directory with it, e.g. on "
+    "Ubuntu 24.04: `apt install clang-18` then "
+    "-DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18.")
 endif()
 
 # Interprocedural optimization (LTO). The lib/app targets carry `if (ipo_supported)`

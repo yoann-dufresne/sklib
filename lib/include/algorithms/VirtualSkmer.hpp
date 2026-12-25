@@ -1502,11 +1502,13 @@ public:
 };
 
 
-// Disk-backed, lazily-loaded reader over a bucketed (VSKMER_3) sorted skmer list. Each query
+// Disk-backed, lazily-loaded reader over a binary (VSKMER_6) sorted skmer list. Each query
 // is routed to its minimizer-prefix bucket and only that bucket's sub-list is read from disk
-// (and cached), so query RAM is bounded by the touched buckets, not the whole index. A
-// VSKMER_2 file is read as a single bucket spanning the whole list (queries load it all on
-// first touch). Move-only (owns an ifstream); obtained via open().
+// (and cached), so query RAM is bounded by the touched buckets, not the whole index.
+// Move-only (owns an ifstream); obtained via open(), with `kuint` of the width given by
+// read_list_header(). open() throws on a missing file, an older format or another width.
+// The presence flags returned by the query methods follow the orientation of the super-k-mer,
+// which may be the reverse of the input's (see ParallelQuery.hpp).
 template<typename kuint>
 class BucketedSkmerListReader {
 public:
