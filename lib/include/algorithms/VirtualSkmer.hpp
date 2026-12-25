@@ -1546,9 +1546,11 @@ public:
         std::vector<uint8_t>().swap(m_cache_sizes[b]);
         std::vector<uint32_t>().swap(m_ptbl[b]);
         m_ptbl_t[b] = 0;
-        std::vector<uint32_t>().swap(m_col_tbl[b]);
-        m_col_t[b].store(0, std::memory_order_relaxed);
-        m_searches[b].store(0, std::memory_order_relaxed);
+        if (m_col_t) {
+            std::vector<uint32_t>().swap(m_col_tbl[b]);
+            m_col_t[b].store(0, std::memory_order_relaxed);
+            m_searches[b].store(0, std::memory_order_relaxed);
+        }
         m_loaded[b].store(0, std::memory_order_relaxed);
     }
 
@@ -1678,6 +1680,8 @@ private:
                             std::vector<BucketDirEntry> dir, std::streamoff payload_start)
         : m_manip(k, m, quotient_bits), m_quotient_bits(quotient_bits), m_in(std::move(in)), m_n_buckets(dir.size())
     {
+        m_mini_bits = (2 * m >= quotient_bits) ? (2 * m - quotient_bits) : 0;
+        bool needs_column_tables {false};
         m_lower.resize(m_n_buckets);
         m_count.resize(m_n_buckets);
         m_byte_offset.resize(m_n_buckets);
@@ -1685,6 +1689,7 @@ private:
         for (uint64_t b {0}; b < m_n_buckets; ++b) {
             m_lower[b] = dir[b].mini_lower_bound;
             m_count[b] = dir[b].count;
+            needs_column_tables |= long_minimizer_runs(b);
             m_byte_offset[b] = off;
             off += static_cast<std::streamoff>(dir[b].count) * static_cast<std::streamoff>(stored_record_bytes<kuint>());
         }
@@ -1692,24 +1697,27 @@ private:
         m_cache_sizes.assign(m_n_buckets, {});
         m_ptbl.assign(m_n_buckets, {});
         m_ptbl_t.assign(m_n_buckets, 0);
-        m_col_tbl.assign(m_n_buckets, {});
-        m_col_t = std::make_unique<std::atomic<uint8_t>[]>(m_n_buckets);
-        m_searches = std::make_unique<std::atomic<uint32_t>[]>(m_n_buckets);
         m_mini_mask = m_manip.kmer_mask(0);
         for (uint64_t c {1}; c <= k - m; ++c) m_mini_mask &= m_manip.kmer_mask(c);
         const uint64_t record_bits {2 * (2 * k - m) - quotient_bits};
         m_top_shift = record_bits > 64 ? record_bits - 64 : 0;
-        // Column key masks: the t most significant bits of each column's k-mer mask, for every t.
-        m_col_masks.resize((COLUMN_TABLE_MAX_BITS + 1) * (k - m + 1));
-        for (uint64_t c {0}; c <= k - m; ++c) {
-            uint64_t left {top_word(m_manip.kmer_mask(c))}, mask {0};
-            for (uint64_t t {1}; t <= COLUMN_TABLE_MAX_BITS; ++t) {
-                mask |= std::bit_floor(left);
-                left &= ~mask;
-                m_col_masks[t * (k - m + 1) + c] = mask;
+        // A sparse directory can have hundreds of thousands of buckets, none of which
+        // will ever use a column table. Avoid allocating per-bucket state in that case.
+        if (needs_column_tables) {
+            m_col_tbl.resize(m_n_buckets);
+            m_col_t = std::make_unique<std::atomic<uint8_t>[]>(m_n_buckets);
+            m_searches = std::make_unique<std::atomic<uint32_t>[]>(m_n_buckets);
+            // Column key masks: the t most significant bits of each column's k-mer mask, for every t.
+            m_col_masks.resize((COLUMN_TABLE_MAX_BITS + 1) * (k - m + 1));
+            for (uint64_t c {0}; c <= k - m; ++c) {
+                uint64_t left {top_word(m_manip.kmer_mask(c))}, mask {0};
+                for (uint64_t t {1}; t <= COLUMN_TABLE_MAX_BITS; ++t) {
+                    mask |= std::bit_floor(left);
+                    left &= ~mask;
+                    m_col_masks[t * (k - m + 1) + c] = mask;
+                }
             }
         }
-        m_mini_bits = (2 * m >= quotient_bits) ? (2 * m - quotient_bits) : 0;
         m_loaded = std::make_unique<std::atomic<uint8_t>[]>(m_n_buckets); // value-initialized to 0
         m_load_mtx = std::make_unique<std::mutex>();
 

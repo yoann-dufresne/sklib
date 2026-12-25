@@ -341,6 +341,11 @@ void expect_reader_matches_span_search(uint64_t k, uint64_t m, uint64_t buckets,
         });
     for (std::thread& t : threads) t.join();
     for (size_t w : wrong) EXPECT_EQ(w, 0u) << tag;
+
+    // Releasing and reloading must work with and without column-table storage.
+    for (uint64_t id = 0; id < reader.n_buckets(); ++id) reader.release_bucket(id);
+    for (size_t i = 0; i < queries.size(); ++i)
+        ASSERT_EQ(reader.query_skmer(queries[i]), expected[i]) << tag;
 }
 
 TEST(ReaderSearch, MatchesSpanSearch) {
