@@ -1622,7 +1622,8 @@ public:
         if (out.empty()) return;
         if (long_minimizer_runs(bucket_id)) {
             // Exactly one search reaches the threshold, so exactly one thread builds the table.
-            if (m_searches[bucket_id].fetch_add(1, std::memory_order_relaxed) == COLUMN_TABLE_MIN_QUERIES)
+            if (m_col_t[bucket_id].load(std::memory_order_relaxed) == 0
+                && m_searches[bucket_id].fetch_add(1, std::memory_order_relaxed) == COLUMN_TABLE_MIN_QUERIES)
                 build_column_tables(bucket_id);
             if (m_col_t[bucket_id].load(std::memory_order_acquire) != 0) {
                 search_with_column_tables(bucket_id, span, truncated_query, first, last, out.data());

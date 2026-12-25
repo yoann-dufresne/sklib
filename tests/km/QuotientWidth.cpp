@@ -14,6 +14,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <io/Skmer.hpp>
@@ -300,4 +301,54 @@ TEST(QuotientWidth, RejectsLegacyV3) {
 
     EXPECT_THROW(km::sortedlist::read_list_header(v3_path), std::runtime_error);
     EXPECT_THROW(km::sortedlist::BucketedSkmerListReader<uint64_t>::open(v3_path), std::runtime_error);
+}
+
+// ---- reader search strategies ------------------------------------------------------------------
+
+// The reader picks a scan, a binary search or the lazily built column tables from the bucket's
+// shape. Whichever answers, the flags are those of the generic span search over the whole bucket.
+// Small m gives the long minimizer runs that trigger the tables. The 4 threads share one reader, so
+// the tables of a bucket are built while others search it.
+template<typename kuint>
+void expect_reader_matches_span_search(uint64_t k, uint64_t m, uint64_t buckets, uint64_t b, const std::string& tag) {
+    const std::string seq = random_dna(40000, 7);
+    std::string mutated = seq.substr(0, 10000);
+    for (size_t i = 0; i < mutated.size(); i += 40) mutated[i] = mutated[i] == 'A' ? 'C' : 'A';
+    const std::string qfa = ::testing::TempDir() + "qw_search_" + tag + ".fa";
+    write_fasta(qfa, mutated + random_dna(3000, 8) + seq.substr(35000));
+    auto reader = km::sortedlist::BucketedSkmerListReader<kuint>::open(
+        build_list<kuint, kuint>(k, m, seq, buckets, b, "search_" + tag));
+
+    km::SkmerManipulator<kuint> full {k, m}, stored {k, m, b};
+    std::vector<km::Skmer<kuint>> queries;
+    std::vector<std::vector<uint8_t>> expected;
+    km::FileSkmerator<kuint> skmerator {full, qfa};
+    size_t present = 0, absent = 0;
+    for (const km::Skmer<kuint> q : skmerator) {
+        queries.push_back(q);
+        expected.push_back(km::sortedlist::search_kmers_in_span<kuint>(
+            stored, reader.load_bucket(reader.bucket_of(q)), km::truncate_skmer<kuint, kuint>(k, m, b, q)));
+        for (uint8_t f : expected.back()) ++(f ? present : absent);
+    }
+    ASSERT_GT(present, 1000u);
+    ASSERT_GT(absent, 1000u);
+
+    std::vector<size_t> wrong(4, 0);
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < wrong.size(); ++t)
+        threads.emplace_back([&, t] {
+            for (size_t i = 0; i < queries.size(); ++i) wrong[t] += reader.query_skmer(queries[i]) != expected[i];
+        });
+    for (std::thread& t : threads) t.join();
+    for (size_t w : wrong) EXPECT_EQ(w, 0u) << tag;
+}
+
+TEST(ReaderSearch, MatchesSpanSearch) {
+    expect_reader_matches_span_search<uint32_t>(15, 2, 4, 2, "u32_tables");
+    expect_reader_matches_span_search<uint32_t>(15, 9, 4, 2, "u32_scan");
+    expect_reader_matches_span_search<uint64_t>(31, 1, 1, 0, "u64_tables");
+    expect_reader_matches_span_search<uint64_t>(31, 3, 1, 0, "u64_binary");
+    expect_reader_matches_span_search<uint64_t>(31, 21, 16, 4, "u64_scan");
+    expect_reader_matches_span_search<__uint128_t>(63, 1, 1, 0, "u128_tables");
+    expect_reader_matches_span_search<km::kuint256>(95, 1, 1, 0, "u256_tables");
 }
