@@ -295,6 +295,47 @@ struct BucketDirEntry {
 };
 static_assert(sizeof(BucketDirEntry) == 2 * sizeof(uint64_t), "BucketDirEntry must be tightly packed");
 
+// Counting-sort a span's record indices into per-column groups: on return, column c's records are
+// idx[off[c] .. off[c+1]) in ascending index order. A record carries a k-mer at exactly the contiguous
+// column interval valid_kmer_bounds_of returns, so each record is touched once instead of once per
+// column (O(n * ncols) record touches, which perf put at ~11% of construct wall time). Shared by the
+// construction (over the enumeration) and the set-op merge (over a stored bucket, where ascending
+// index == ascending k-mer order at column c, the sorted invariant).
+// `Filtered` (compile-time): when true, records with drop[i]!=0 are excluded entirely -- the set-op
+// identical-record fast-path (mark_identical_records). `Filtered=false` has no per-record test and no
+// `drop` access.
+template<bool Filtered = false, typename store, typename View>
+inline void build_column_csr(const km::SkmerManipulator<store>& cmp,
+                             const View& L, size_t n, uint64_t ncols,
+                             std::vector<uint32_t>& idx, std::vector<uint32_t>& off,
+                             const char* drop = nullptr) {
+    // Pass 1 -- per-column counts via a difference array: a record valid at columns [s, hi] is applied
+    // in O(1) as +1 at s and -1 at hi+1, then a single prefix sum. Scratch reused across buckets.
+    thread_local std::vector<int64_t> col_diff;
+    thread_local std::vector<uint32_t> cur;
+    col_diff.assign(ncols + 1, 0);
+    for (size_t i {0}; i < n; ++i) {
+        if constexpr (Filtered) { if (drop[i]) continue; }
+        const auto [s, e] {cmp.valid_kmer_bounds_of(L.pref(i), L.suff(i))};
+        if (e < s) continue;                       // no valid k-mer (unsigned: a wrapped s>e is skipped)
+        const uint64_t hi {e < ncols ? e : ncols - 1};
+        ++col_diff[s];
+        --col_diff[hi + 1];
+    }
+    off.assign(ncols + 1, 0);
+    int64_t running {0};
+    for (uint64_t c {0}; c < ncols; ++c) { running += col_diff[c]; off[c + 1] = off[c] + static_cast<uint32_t>(running); }
+    idx.resize(off[ncols]);
+    cur.assign(off.begin(), off.end() - 1);
+    uint32_t* const next {cur.data()};             // placement cursors (a plain pointer: no TLS access in the loop)
+    for (size_t i {0}; i < n; ++i) {
+        if constexpr (Filtered) { if (drop[i]) continue; }
+        const auto [s, e] {cmp.valid_kmer_bounds_of(L.pref(i), L.suff(i))};
+        if (e < s) continue;
+        for (uint64_t c {s}; c <= e && c < ncols; ++c) idx[next[c]++] = static_cast<uint32_t>(i);
+    }
+}
+
 // Walk outward from `position_in_list` (down to `minimum`, then up to `maximum`) to the
 // closest super-k-mer that actually carries a k-mer at `kmer_position_in_skmer`. Span-based
 // twin of the former SortedVirtualSkmerList member, so the search below works on any
@@ -544,6 +585,26 @@ inline std::vector<uint8_t> search_kmers_in_span(
     return search_kmers_in_span<kuint>(manip, SkmerAos<kuint>{list, list_size}, query, span_lo, span_hi);
 }
 
+// Enumerate super-k-mers from a file and query them against `list` one after another, flushing the
+// results in bounded groups to keep memory flat.
+template<typename kuint, typename List>
+inline void query_file(List& list, SkmerManipulator<kuint>& manip, const std::string& filename, std::ostream& os) {
+    constexpr uint64_t MAX_INGESTED_SKMER {4096};
+    km::FileSkmerator<kuint> file_skmerator {manip, filename};
+
+    std::vector<km::Skmer<kuint>> buffer;
+    buffer.reserve(MAX_INGESTED_SKMER);
+    for (km::Skmer<kuint> const skmer : file_skmerator){
+        buffer.emplace_back(skmer);
+        if (buffer.size() == MAX_INGESTED_SKMER){
+            km::sortedlist::util::print_query_results(list.query_skmer_batch(buffer), os);
+            buffer.clear();
+        }
+    }
+    if (!buffer.empty())
+        km::sortedlist::util::print_query_results(list.query_skmer_batch(buffer), os);
+}
+
 // VIRTUAL SUPERKMER CLASS
 template<typename kuint>
 struct Virtual_skmer {
@@ -648,11 +709,12 @@ class SortedVirtualSkmerList {
         // byte-identical.
         // Without a caller-supplied layout (construction), the per-column valid-id lists come from a
         // column CSR built ONCE over the enumeration instead of re-scanning the whole enumeration for
-        // each of the k-m+1 columns. See build_enumeration_csr / sort_column_from_csr: the slice is
+        // each of the k-m+1 columns. See build_column_csr / sort_column_from_csr: the slice is
         // the same ascending-id list sort_column's scan produced, so the sort/unique below sees
         // identical input and the output is byte-identical.
         if (!col_offsets)
-            build_enumeration_csr(skmer_enumeration, m_manip.k - m_manip.m + 1);
+            build_column_csr(m_manip, SkmerAos<kuint>{skmer_enumeration.data(), static_cast<int64_t>(skmer_enumeration.size())},
+                             skmer_enumeration.size(), m_manip.k - m_manip.m + 1, m_csr_idx, m_csr_off);
         auto column_ids = [&](uint64_t pos) -> std::vector<uint64_t> {
             if (col_offsets) {
                 const uint64_t lo {(*col_offsets)[pos]}, hi {(*col_offsets)[pos + 1]};
@@ -665,43 +727,21 @@ class SortedVirtualSkmerList {
 
         // 0 - sort the column ids based on kmers of the first column
         window.slide(column_ids(right_column_position));
-        // cout << "order col " << 0 << "\t";
-        // for (const auto& x : window.right())
-        //     cout << x << ",";
-        // cout << endl;
         right_column_position++;
 
         LList vskmer_list;
-        // SkmerPrettyPrinter<kuint> pp {5, 2};
-
         vskmer_list.reserve(window.right().size());
         for(const uint64_t el: window.right()){
             vskmer_list.emplace_back(m_manip.get_skmer_of_kmer(skmer_enumeration[el],0),el);
         }
 
-        // cout << "VSkmer List " << 0 << endl;
-        // for (const Virtual_skmer<kuint>& vskm : vskmer_list){
-        //         pp << vskm.skmer;
-        //         cout << pp << " last_id:" << vskm.last_id << endl;
-        //         // cout << vskm << endl;
-        //     }
-        // cout << endl << endl;
-
         // while there are columns, compute the next column, compute valid overlaps, merge them into VirtualSkmer
         while(right_column_position <= m_manip.k - m_manip.m ){
             // 1 - sort the column ids based on kmers
             window.slide(column_ids(right_column_position));
-            // cout << "order col " << right_column_position << "\t";
-            // for (const auto& x : window.right())
-            //     cout << x << ",";
-            // cout << endl;
 
             // 2 - compute candidate overlaps for a pair of columns (into the reused buffer)
             get_candidate_overlaps(skmer_enumeration, left_column_position, window.left(), window.right(), candidate_overlaps);
-            // cout << "candidate overlaps for " << right_column_position << "\t";
-            // for (const auto& o : candidate_overlaps)
-            //     cout << "(" << o.first << ";" << o.second << ") , ";
-            // cout << endl;
 
             // 3 - get valid overlaps using colinear chaining (into the reused buffer)
             if(candidate_overlaps.size() != 0){
@@ -712,27 +752,13 @@ class SortedVirtualSkmerList {
                     valid_overlaps = km::chaining::colinear_chaining(candidate_overlaps.begin(), candidate_overlaps.end());
             }
             else { valid_overlaps.clear(); }
-            // cout << "valid overlaps for " << right_column_position << "\t";
-            // for (const auto& o : valid_overlaps)
-            //     cout << "(" << o.first << ";" << o.second << ") , ";
-            // cout << endl;
-
 
             // 4 - reconcile kmers by merging columns
             merge_LList_column(skmer_enumeration, vskmer_list, window.left(), window.right(), valid_overlaps, right_column_position);
-            // cout << "VSkmer List " << right_column_position << endl;
-            // for (const Virtual_skmer<kuint>& vskm : vskmer_list) {
-            //     pp << vskm.skmer;
-            //     cout << pp << " last_id:" << vskm.last_id << " expandable: " << vskm.expandable << endl;
-            //     // cout << vskm << endl;
-            // }
-            // cout << endl;
 
             // go to next iteration
             left_column_position = right_column_position;
             right_column_position++;
-            
-            // cout << endl;
         }
 
         // Clear any prior content so the instance can be reused across many enumerations (the set-op
@@ -762,25 +788,7 @@ class SortedVirtualSkmerList {
     }
 
     void query(const std::string filename, std::ostream& os = std::cout) {
-        constexpr uint64_t MAX_INGESTED_SKMER {4096};
-        // Enumerate super-k-mers from the file and query them one after another,
-        // flushing results in bounded groups to keep memory flat.
-        km::FileSkmerator<kuint> file_skmerator {m_manip, filename};
-
-        std::vector<km::Skmer<kuint>> buffer;
-        buffer.reserve(MAX_INGESTED_SKMER);
-
-        for (km::Skmer<kuint> const skmer : file_skmerator){
-          buffer.emplace_back(skmer);
-          if (buffer.size() == MAX_INGESTED_SKMER){
-            km::sortedlist::util::print_query_results(query_skmer_batch(buffer), os);
-            buffer.clear();
-          }
-        }
-
-        // taking care of the last elements, if present
-        if (!buffer.empty())
-          km::sortedlist::util::print_query_results(query_skmer_batch(buffer), os);
+        query_file(*this, m_manip, filename, os);
     }
 
     void add_list(std::vector<Skmer<kuint>>&  list){
@@ -862,15 +870,13 @@ class SortedVirtualSkmerList {
     std::vector<typename Skmer<kuint>::pair> m_gco_keys;   // right column's overlap keys (parallel to right_column)
     std::vector<int64_t> m_gco_head;                       // hash bucket -> first right index in its chain, or -1
     std::vector<int64_t> m_gco_next;                       // right index -> next index in the same chain, or -1
-    // Column CSR over the enumeration (build_enumeration_csr): column c's valid ids are
+    // Column CSR over the enumeration (build_column_csr): column c's valid ids are
     // m_csr_idx[m_csr_off[c] .. m_csr_off[c+1]). Members so the buffers are reused across the
     // buckets a single compactor processes instead of being reallocated per bucket.
     std::vector<uint32_t> m_csr_off;
     std::vector<uint32_t> m_csr_idx;
     struct KeyId { typename Skmer<kuint>::pair key; uint32_t id; };
     std::vector<KeyId> m_keybuf;                           // reused (key, id) sort buffer
-    std::vector<uint32_t> m_csr_cur;                       // placement cursors (pass 2)
-    std::vector<int64_t>  m_csr_diff;                      // per-column count difference array (pass 1)
     // Overlap/chain buffers, reused across every column of every bucket (see
     // generate_sorted_list_from_enumeration): they used to be locals rebuilt per bucket / per column.
     std::vector<overlap> m_candidate_overlaps;
@@ -878,47 +884,6 @@ class SortedVirtualSkmerList {
     km::chaining::GreedyScratch m_greedy_scratch;
 
     private:
-
-    /** Column CSR over the whole enumeration: on return, the ids valid at column `c` are
-     * m_csr_idx[m_csr_off[c] .. m_csr_off[c+1]) in ascending order.
-     *
-     * A record carries a k-mer at exactly the contiguous column interval get_valid_kmer_bounds
-     * returns (has_valid_kmer(sk, c) is literally `start <= c && c <= end` on those bounds), so one
-     * pass over the enumeration determines every column's membership. The previous code instead
-     * re-scanned the WHOLE enumeration once per column, testing has_valid_kmer on every record:
-     * O(n * ncols) record touches, i.e. n*ncols*sizeof(Skmer) bytes of traffic (48 B x 33 columns
-     * at k=63). perf put sort_column at 11.1% (k=31) / 11.7% (k=63) of construct wall time. The CSR
-     * touches each record once and then writes one uint32 per (record, column) pair: ~180 B/record
-     * instead of ~1584 B/record at k=63.
-     *
-     * Counts come from a difference array (+1 at `start`, -1 past `end`, then a prefix sum) so the
-     * count pass is O(1) per record rather than O(columns spanned). Buffers are members, reused
-     * across the buckets one compactor processes.
-     **/
-    void build_enumeration_csr(std::vector<Skmer<kuint>> const& enumeration, uint64_t ncols) {
-        const size_t n {enumeration.size()};
-        m_csr_diff.assign(ncols + 1, 0);
-        for (size_t i {0}; i < n; ++i) {
-            const auto [s, e] {m_manip.get_valid_kmer_bounds(enumeration[i])};
-            if (e < s) continue;                    // no valid k-mer (unsigned: a wrapped s>e is skipped)
-            const uint64_t hi {e < ncols ? e : ncols - 1};
-            ++m_csr_diff[s];
-            --m_csr_diff[hi + 1];
-        }
-        m_csr_off.assign(ncols + 1, 0);
-        int64_t running {0};
-        for (uint64_t c {0}; c < ncols; ++c) {
-            running += m_csr_diff[c];
-            m_csr_off[c + 1] = m_csr_off[c] + static_cast<uint32_t>(running);
-        }
-        m_csr_idx.resize(m_csr_off[ncols]);
-        m_csr_cur.assign(m_csr_off.begin(), m_csr_off.end() - 1);
-        for (size_t i {0}; i < n; ++i) {
-            const auto [s, e] {m_manip.get_valid_kmer_bounds(enumeration[i])};
-            if (e < s) continue;
-            for (uint64_t c {s}; c <= e && c < ncols; ++c) m_csr_idx[m_csr_cur[c]++] = static_cast<uint32_t>(i);
-        }
-    }
 
     /** sort_column's result for column `pos`, taken from the prebuilt CSR slice instead of a fresh
      * scan. The slice holds exactly the ids sort_column's first pass collected, in the same
@@ -1110,12 +1075,32 @@ class SortedVirtualSkmerList {
     size_t col_idx = 0;
     size_t overlap_idx = 0;
 
-    // Main merge loop
-    while (list_idx < list.size() && col_idx < column.size() &&
-           overlap_idx < valid_overlaps.size()) {
+    const auto column_skmer = [&] {
+        assert(column[col_idx] < skmer_enumeration.size());
+        return m_manip.get_skmer_of_kmer(skmer_enumeration[column[col_idx]], column_pos);
+    };
+    const auto emit_column = [&](const Skmer<kuint>& skmer) {
+        merged.emplace_back(skmer.m_pair, skmer.m_pref_size, skmer.m_suff_size, column[col_idx]);
+        col_idx++;
+    };
+    // Every list element passed through is NOT extended at column_pos, so it is closed. Leaving it
+    // expandable is a bug: one raw super-k-mer contributes k-mers to several columns under the SAME
+    // enumeration id, so a later column's overlap whose left id is that id would match this stale
+    // record (is_left compares last_id only) before the record that really ends at the left column,
+    // extend it past a gap and leave it at a list position that is no longer sorted for its new
+    // columns. The k-mer set stays exact, but the per-column sorted invariant breaks, so set-op merges
+    // miss shared k-mers (seen on ocean k=63 --buckets 262144).
+    const auto emit_closed_list = [&] {
+        list[list_idx].expandable = false;
+        merged.push_back(std::move(list[list_idx]));
+        list_idx++;
+    };
 
-        bool is_left = list[list_idx].expandable and (list[list_idx].last_id == left_column[valid_overlaps[overlap_idx].first] );
-        bool is_right = (column[col_idx] == column[valid_overlaps[overlap_idx].second] );
+    while (list_idx < list.size() && col_idx < column.size()) {
+        // Once the overlaps are exhausted, both flags stay false: plain merge (CASE D).
+        const bool pending = overlap_idx < valid_overlaps.size();
+        const bool is_left = pending && list[list_idx].expandable && list[list_idx].last_id == left_column[valid_overlaps[overlap_idx].first];
+        const bool is_right = pending && column[col_idx] == column[valid_overlaps[overlap_idx].second];
 
         if (is_left && is_right) {
             // CASE A: Both elements are in overlap - merge
@@ -1129,93 +1114,23 @@ class SortedVirtualSkmerList {
         else if (is_left) {
             // CASE B: Only list element in overlap - emit column element,
             // keep list element pending against the same overlap entry.
-            assert(column[col_idx] < skmer_enumeration.size());
-            auto skmer = m_manip.get_skmer_of_kmer(skmer_enumeration[column[col_idx]], column_pos);
-            merged.emplace_back(
-                skmer.m_pair,
-                skmer.m_pref_size,
-                skmer.m_suff_size,
-                column[col_idx]
-            );
-            col_idx++;
+            emit_column(column_skmer());
         }
         else if (is_right) {
             // CASE C: Only column element in overlap - advance list
-            // Close the skmer
-            list[list_idx].expandable = false;
-            merged.push_back(std::move(list[list_idx]));
-            list_idx++;
+            emit_closed_list();
         }
         else {
             // CASE D: Neither in overlap - compare and emit smaller
-            assert(column[col_idx] < skmer_enumeration.size());
-            auto col_skmer = m_manip.get_skmer_of_kmer(
-                skmer_enumeration[column[col_idx]], column_pos);
-
-            if (list[list_idx].skmer <= col_skmer) {
-                // Close the skmer
-                list[list_idx].expandable = false;
-                merged.push_back(std::move(list[list_idx]));
-                list_idx++;
-            } else {
-                merged.emplace_back(
-                    col_skmer.m_pair,
-                    col_skmer.m_pref_size,
-                    col_skmer.m_suff_size,
-                    column[col_idx]
-                );
-                col_idx++;
-            }
+            const Skmer<kuint> col_skmer = column_skmer();
+            if (list[list_idx].skmer <= col_skmer) emit_closed_list();
+            else                                   emit_column(col_skmer);
         }
     }
 
-    // Every list element passed through below is NOT extended at column_pos, so it is closed, as in
-    // CASE C / CASE D above. Leaving it expandable is a bug: one raw super-k-mer contributes k-mers to
-    // several columns under the SAME enumeration id, so a later column's overlap whose left id is
-    // that id would match this stale record (is_left compares last_id only) before the record that
-    // really ends at the left column, extend it past a gap and leave it at a list position that is no
-    // longer sorted for its new columns. The k-mer set stays exact, but the per-column sorted
-    // invariant breaks, so set-op merges miss shared k-mers (seen on ocean k=63 --buckets 262144).
-    // Handle remaining elements when overlaps are exhausted but both lists have elements
-    while (list_idx < list.size() && col_idx < column.size()) {
-        assert(column[col_idx] < skmer_enumeration.size());
-        auto col_skmer = m_manip.get_skmer_of_kmer(
-            skmer_enumeration[column[col_idx]], column_pos);
-
-        if (list[list_idx].skmer <= col_skmer) {
-            list[list_idx].expandable = false;
-            merged.push_back(std::move(list[list_idx]));
-            list_idx++;
-        } else {
-            merged.emplace_back(
-                col_skmer.m_pair,
-                col_skmer.m_pref_size,
-                col_skmer.m_suff_size,
-                column[col_idx]
-            );
-            col_idx++;
-        }
-    }
-
-    // Append any remaining column elements
-    while (col_idx < column.size()) {
-        assert(column[col_idx] < skmer_enumeration.size());
-        auto skmer = m_manip.get_skmer_of_kmer(skmer_enumeration[column[col_idx]], column_pos);
-        merged.emplace_back(
-            skmer.m_pair,
-            skmer.m_pref_size,
-            skmer.m_suff_size,
-            column[col_idx]
-        );
-        col_idx++;
-    }
-
-    // Append any remaining list elements (not extended at column_pos either: close them)
-    while (list_idx < list.size()) {
-        list[list_idx].expandable = false;
-        merged.push_back(std::move(list[list_idx]));
-        list_idx++;
-    }
+    // Append whichever side remains
+    while (col_idx < column.size()) emit_column(column_skmer());
+    while (list_idx < list.size()) emit_closed_list();
 
     // Hand the merged result back to the caller and keep the now-stale `list`
     // storage as the scratch buffer for the next column.
@@ -1223,6 +1138,54 @@ class SortedVirtualSkmerList {
 }
 
 }; // end of my class
+
+
+// Minimal, width-agnostic view of a list-file header. Lets the CLI/query side read k/m and the
+// record width before instantiating a width-specific reader (the templates can't be chosen until
+// the width is known).
+struct ListHeaderInfo {
+    uint64_t k {0};
+    uint64_t m {0};
+    uint64_t count {0};
+    uint64_t n_buckets {1};
+    uint64_t store_width_bytes {8};
+    uint64_t quotient_bits {0};
+};
+
+// Reads the fixed-size part of the header, leaving `in` at the bucket directory. Legacy formats are
+// rejected (rebuild required).
+inline ListHeaderInfo read_list_header(std::istream& in, const std::string& filename) {
+    if (in.fail())
+        throw std::runtime_error("Error opening file for reading: " + filename);
+
+    const auto read_u64 = [&in] {
+        uint64_t value {0};
+        in.read(reinterpret_cast<char*>(&value), sizeof(value));
+        return value;
+    };
+    const uint64_t magic {read_u64()};
+    if (in.fail())
+        throw std::runtime_error("Error reading magic number from file: " + filename);
+    km::sortedlist::util::require_v6_or_throw(magic, filename);
+
+    // Braced initialization evaluates left to right, i.e. in file order.
+    const ListHeaderInfo info{read_u64(), read_u64(), read_u64(), read_u64(), read_u64(), read_u64()};
+    if (in.fail())
+        throw std::runtime_error("Error reading header from file: " + filename);
+    return info;
+}
+
+inline ListHeaderInfo read_list_header(const std::string& filename) {
+    std::ifstream in(filename, std::ios::binary);
+    return read_list_header(in, filename);
+}
+
+// Reject a file whose records are not `width` bytes per integer.
+inline void require_store_width(const ListHeaderInfo& info, uint64_t width) {
+    if (info.store_width_bytes != width)
+        throw std::runtime_error("Record width mismatch: file stores " + std::to_string(info.store_width_bytes) +
+                                 "-byte skmers but the reader was instantiated for " + std::to_string(width));
+}
 
 
 // VIRTUAL SUPERKMER LIST SERIALIZER
@@ -1237,22 +1200,10 @@ public:
             return outFile.close();
         }
 
-        // VSKMER_4 header with a single bucket covering the whole list (lower bound 0). The record
-        // width (this kuint) is recorded so the query side re-selects it; the in-RAM path never
-        // quotients, so b = 0. Written inline with no seek, so non-seekable targets like
-        // /dev/stdout still work.
-        const uint64_t count = list.size();
-        const uint64_t n_buckets = 1;
-        const uint64_t store_width = sizeof(kuint);
-        const uint64_t quotient_bits = 0;
-        outFile.write(reinterpret_cast<const char*>(&km::sortedlist::util::ENDIANNESS_SANITY_INTEGER_V6), sizeof(uint64_t));
-        outFile.write(reinterpret_cast<const char*>(&list.m_manip.k), sizeof(uint64_t));
-        outFile.write(reinterpret_cast<const char*>(&list.m_manip.m), sizeof(uint64_t));
-        outFile.write(reinterpret_cast<const char*>(&count), sizeof(uint64_t));
-        outFile.write(reinterpret_cast<const char*>(&n_buckets), sizeof(uint64_t));
-        outFile.write(reinterpret_cast<const char*>(&store_width), sizeof(uint64_t));
-        outFile.write(reinterpret_cast<const char*>(&quotient_bits), sizeof(uint64_t));
-        const BucketDirEntry only{0, count};
+        // A single bucket covering the whole list (lower bound 0). The in-RAM path never quotients, so
+        // b = 0. Written with no seek, so non-seekable targets like /dev/stdout still work.
+        write_header_fields(outFile, list.m_manip.k, list.m_manip.m, list.size(), /*n_buckets*/ 1, sizeof(kuint), /*b*/ 0);
+        const BucketDirEntry only{0, list.size()};
         outFile.write(reinterpret_cast<const char*>(&only), sizeof(BucketDirEntry));
 
         if (!outFile) {
@@ -1260,17 +1211,9 @@ public:
             return;
         }
 
-        // Payload in the VSKMER_6 split layout (pairs, then size bytes).
-        {
-            std::string bytes;
-            serialize_payload(list.m_skmer_list, bytes);
-            if (!bytes.empty()) outFile.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        }
-
-        int went_good = outFile.good() ? true : false;
-        if(!went_good){
+        append_payload(outFile, list.m_skmer_list);
+        if (!outFile.good())
             std::cerr << "Error in the writing of the skmer to disk to file: " << filename << std::endl;
-        }
         return outFile.close();
     }
 
@@ -1296,13 +1239,7 @@ public:
     static void write_header(std::ofstream& out, uint64_t k, uint64_t m, uint64_t count,
                              uint64_t n_buckets, uint64_t store_width = sizeof(kuint),
                              uint64_t quotient_bits = 0) {
-        out.write(reinterpret_cast<const char*>(&km::sortedlist::util::ENDIANNESS_SANITY_INTEGER_V6), sizeof(uint64_t));
-        out.write(reinterpret_cast<const char*>(&k), sizeof(uint64_t));
-        out.write(reinterpret_cast<const char*>(&m), sizeof(uint64_t));
-        out.write(reinterpret_cast<const char*>(&count), sizeof(uint64_t));
-        out.write(reinterpret_cast<const char*>(&n_buckets), sizeof(uint64_t));
-        out.write(reinterpret_cast<const char*>(&store_width), sizeof(uint64_t));
-        out.write(reinterpret_cast<const char*>(&quotient_bits), sizeof(uint64_t));
+        write_header_fields(out, k, m, count, n_buckets, store_width, quotient_bits);
         // Reserve the directory; patch_directory() fills it once per-bucket counts are known.
         const std::vector<BucketDirEntry> placeholder(n_buckets, BucketDirEntry{0, 0});
         if (n_buckets)
@@ -1337,6 +1274,20 @@ public:
             sz[2 * i]     = static_cast<char>(static_cast<uint8_t>(list[i].m_pref_size));
             sz[2 * i + 1] = static_cast<char>(static_cast<uint8_t>(list[i].m_suff_size));
         }
+    }
+
+    // Read back `n` records of a payload written by serialize_payload, starting at byte `offset`.
+    // Returns false on a read error.
+    static bool read_payload(std::istream& in, std::streamoff offset, uint64_t n,
+                             std::vector<typename Skmer<kuint>::pair>& pairs, std::vector<uint8_t>& sizes) {
+        pairs.resize(n);
+        sizes.resize(2 * n);
+        if (n == 0) return true;
+        in.clear();                                  // drop any EOF/fail flag from a previous read
+        in.seekg(offset, std::ios::beg);
+        in.read(reinterpret_cast<char*>(pairs.data()), static_cast<std::streamsize>(n * 2 * sizeof(kuint)));
+        in.read(reinterpret_cast<char*>(sizes.data()), static_cast<std::streamsize>(2 * n));
+        return !in.fail();
     }
 
     static void patch_count(std::ofstream& out, uint64_t total) {
@@ -1420,84 +1371,33 @@ public:
      */
     static SortedVirtualSkmerList<kuint> load(const std::string& filename) {
         std::ifstream inFile(filename, std::ios::binary);
+        const ListHeaderInfo info {read_list_header(inFile, filename)};
+        require_store_width(info, sizeof(kuint));
+        // load() returns one concatenated globally-sorted list (it ignores the bucket directory), which
+        // only holds for a non-quotiented file (b==0); a quotiented list must be queried per-bucket.
+        if (info.quotient_bits != 0)
+            throw std::runtime_error("load() cannot read a quotiented list (b=" + std::to_string(info.quotient_bits) +
+                                     ") as one global list; query it via BucketedSkmerListReader");
 
-        if (inFile.fail()) {
-            throw std::runtime_error("Error opening file for reading: " + filename);
-        }
-
-        // Read and check read_endianess_int
-        uint64_t read_endianess_int;
-        inFile.read(reinterpret_cast<char*>(&read_endianess_int), sizeof(uint64_t));
-
-        if (inFile.fail()) {
-            throw std::runtime_error("Error reading magic number from file: " + filename);
-        }
-
-        // Only VSKMER_5 is accepted (ψ-permuted layout). load() returns the whole concatenated
-        // list (it ignores the bucket directory); the lazy per-bucket reader lives in
-        // BucketedSkmerListReader. Legacy V2/V3/V4 are rejected (rebuild required).
-        km::sortedlist::util::require_v6_or_throw(read_endianess_int, filename);
-
-        uint64_t file_k, file_m;
-        inFile.read(reinterpret_cast<char*>(&file_k), sizeof(uint64_t));
-        inFile.read(reinterpret_cast<char*>(&file_m), sizeof(uint64_t));
-
-        if (inFile.fail()) {
-            throw std::runtime_error("Error reading k and m values from file: " + filename);
-        }
-
-        SortedVirtualSkmerList<kuint> m_virtual_skmer_list(file_k, file_m);
-
-        uint64_t count;
-        inFile.read(reinterpret_cast<char*>(&count), sizeof(uint64_t));
-
-        if (inFile.fail()) {
-            throw std::runtime_error("Error reading count from file: " + filename);
-        }
-
-        {
-            // Skip n_buckets + width/quotient + the per-bucket directory; we read the full payload
-            // below. load() returns one concatenated globally-sorted list, which only holds for a
-            // non-quotiented file (b==0); a quotiented list must be queried per-bucket.
-            uint64_t n_buckets, store_width, quotient_bits;
-            inFile.read(reinterpret_cast<char*>(&n_buckets), sizeof(uint64_t));
-            inFile.read(reinterpret_cast<char*>(&store_width), sizeof(uint64_t));
-            inFile.read(reinterpret_cast<char*>(&quotient_bits), sizeof(uint64_t));
-            if (inFile.fail())
-                throw std::runtime_error("Error reading V5 header from file: " + filename);
-            if (store_width != sizeof(kuint))
-                throw std::runtime_error("Record width mismatch: file stores " + std::to_string(store_width) +
-                                         "-byte skmers but load() was instantiated for " + std::to_string(sizeof(kuint)));
-            if (quotient_bits != 0)
-                throw std::runtime_error("load() cannot read a quotiented list (b=" + std::to_string(quotient_bits) +
-                                         ") as one global list; query it via BucketedSkmerListReader");
-            inFile.seekg(static_cast<std::streamoff>(n_buckets) * static_cast<std::streamoff>(sizeof(BucketDirEntry)),
-                         std::ios::cur);
-        }
-
-        // Read the split payload back into AoS records (this legacy whole-list path keeps the
-        // in-RAM SortedVirtualSkmerList representation).
-        {
-            std::vector<typename Skmer<kuint>::pair> pairs(count);
-            std::vector<uint8_t> sizes(2 * count);
-            if (count) {
-                inFile.read(reinterpret_cast<char*>(pairs.data()),
-                            static_cast<std::streamsize>(count * 2 * sizeof(kuint)));
-                inFile.read(reinterpret_cast<char*>(sizes.data()),
-                            static_cast<std::streamsize>(2 * count));
-            }
-            m_virtual_skmer_list.m_skmer_list.resize(count);
-            for (uint64_t i {0}; i < count; ++i)
-                m_virtual_skmer_list.m_skmer_list[i] =
-                    Skmer<kuint>(pairs[i], sizes[2 * i], sizes[2 * i + 1]);
-        }
-
-        if (inFile.fail()) {
+        // This legacy whole-list path keeps the in-RAM AoS representation of SortedVirtualSkmerList.
+        std::vector<typename Skmer<kuint>::pair> pairs;
+        std::vector<uint8_t> sizes;
+        if (!read_payload(inFile, header_bytes(info.n_buckets), info.count, pairs, sizes))
             throw std::runtime_error("Error reading virtual skmer data from file: " + filename);
-        }
+        SortedVirtualSkmerList<kuint> list(info.k, info.m);
+        list.m_skmer_list.reserve(info.count);
+        for (uint64_t i {0}; i < info.count; ++i)
+            list.m_skmer_list.emplace_back(pairs[i], sizes[2 * i], sizes[2 * i + 1]);
+        return list;
+    }
 
-        inFile.close();
-        return m_virtual_skmer_list;
+private:
+    static void write_header_fields(std::ofstream& out, uint64_t k, uint64_t m, uint64_t count,
+                                    uint64_t n_buckets, uint64_t store_width, uint64_t quotient_bits) {
+        const uint64_t fields[] {km::sortedlist::util::ENDIANNESS_SANITY_INTEGER_V6,
+                                 k, m, count, n_buckets, store_width, quotient_bits};
+        static_assert(sizeof(fields) == DIRECTORY_OFFSET);
+        out.write(reinterpret_cast<const char*>(fields), sizeof(fields));
     }
 };
 
@@ -1512,46 +1412,17 @@ class BucketedSkmerListReader {
 public:
     static BucketedSkmerListReader open(const std::string& filename) {
         std::ifstream in(filename, std::ios::binary);
+        const ListHeaderInfo info {read_list_header(in, filename)};
+        require_store_width(info, sizeof(kuint));
+
+        std::vector<BucketDirEntry> dir(info.n_buckets);
+        in.read(reinterpret_cast<char*>(dir.data()),
+                static_cast<std::streamsize>(info.n_buckets * sizeof(BucketDirEntry)));
         if (in.fail())
-            throw std::runtime_error("Error opening file for reading: " + filename);
+            throw std::runtime_error("Error reading bucket directory from file: " + filename);
 
-        uint64_t magic;
-        in.read(reinterpret_cast<char*>(&magic), sizeof(uint64_t));
-        if (in.fail())
-            throw std::runtime_error("Error reading magic number from file: " + filename);
-
-        km::sortedlist::util::require_v6_or_throw(magic, filename);
-
-        uint64_t file_k, file_m, count;
-        in.read(reinterpret_cast<char*>(&file_k), sizeof(uint64_t));
-        in.read(reinterpret_cast<char*>(&file_m), sizeof(uint64_t));
-        in.read(reinterpret_cast<char*>(&count), sizeof(uint64_t));
-        if (in.fail())
-            throw std::runtime_error("Error reading header from file: " + filename);
-
-        std::vector<BucketDirEntry> dir;
-        std::streamoff payload_start;
-        uint64_t quotient_bits = 0;
-        {
-            uint64_t n_buckets, store_width;
-            in.read(reinterpret_cast<char*>(&n_buckets), sizeof(uint64_t));
-            in.read(reinterpret_cast<char*>(&store_width), sizeof(uint64_t));
-            in.read(reinterpret_cast<char*>(&quotient_bits), sizeof(uint64_t));
-            if (in.fail())
-                throw std::runtime_error("Error reading V5 header from file: " + filename);
-            if (store_width != sizeof(kuint))
-                throw std::runtime_error("Record width mismatch: file stores " + std::to_string(store_width) +
-                                         "-byte skmers but the reader was instantiated for " + std::to_string(sizeof(kuint)));
-            dir.resize(n_buckets);
-            if (n_buckets)
-                in.read(reinterpret_cast<char*>(dir.data()),
-                        static_cast<std::streamsize>(n_buckets * sizeof(BucketDirEntry)));
-            if (in.fail())
-                throw std::runtime_error("Error reading bucket directory from file: " + filename);
-            payload_start = VirtualSkmerSerializer<kuint>::header_bytes(n_buckets);
-        }
-
-        BucketedSkmerListReader reader(file_k, file_m, quotient_bits, std::move(in), std::move(dir), payload_start);
+        BucketedSkmerListReader reader(info.k, info.m, info.quotient_bits, std::move(in), std::move(dir),
+                                       VirtualSkmerSerializer<kuint>::header_bytes(info.n_buckets));
         reader.m_path = filename;   // remembered so set-ops can open private per-worker read handles
         return reader;
     }
@@ -1640,20 +1511,14 @@ public:
     // the stored (quotiented) representation before searching. With b == 0 the truncation is a
     // width-preserving copy, so this matches the pre-quotient behaviour exactly.
     std::vector<uint8_t> query_skmer(const Skmer<kuint>& query) {
-        const uint64_t bid {bucket_of(query)};
-        const Skmer<kuint> trunc {km::truncate_skmer<kuint, kuint>(m_manip.k, m_manip.m, m_quotient_bits, query)};
-        const SkmerSpan<kuint> span = bucket(bid);
-        const auto [lo, hi] {prefix_range(bid, trunc)};
-        return km::sortedlist::search_kmers_in_span<kuint>(m_manip, span, trunc, lo, hi);
+        std::vector<uint8_t> out;
+        query_skmer_into(query, out);
+        return out;
     }
 
     // Like query_skmer but writes flags into `out`, reusing its capacity (no per-query allocation).
     void query_skmer_into(const Skmer<kuint>& query, std::vector<uint8_t>& out) {
-        const uint64_t bid {bucket_of(query)};
-        const Skmer<kuint> trunc {km::truncate_skmer<kuint, kuint>(m_manip.k, m_manip.m, m_quotient_bits, query)};
-        const SkmerSpan<kuint> span = bucket(bid);
-        const auto [lo, hi] {prefix_range(bid, trunc)};
-        km::sortedlist::search_kmers_in_span_into<kuint>(m_manip, span, trunc, out, lo, hi);
+        query_into(bucket_of(query), km::truncate_skmer<kuint, kuint>(m_manip.k, m_manip.m, m_quotient_bits, query), out);
     }
 
     // Driver path for gen > store (the wide query is parsed and routed elsewhere): search a known
@@ -1672,24 +1537,8 @@ public:
         return result;
     }
 
-    // Enumerate super-k-mers from a file and query them, flushing results in bounded groups.
     void query(const std::string& filename, std::ostream& os = std::cout) {
-        constexpr uint64_t MAX_INGESTED_SKMER {4096};
-        km::FileSkmerator<kuint> file_skmerator {m_manip, filename};
-
-        std::vector<km::Skmer<kuint>> buffer;
-        buffer.reserve(MAX_INGESTED_SKMER);
-
-        for (km::Skmer<kuint> const skmer : file_skmerator){
-            buffer.emplace_back(skmer);
-            if (buffer.size() == MAX_INGESTED_SKMER){
-                km::sortedlist::util::print_query_results(query_skmer_batch(buffer), os);
-                buffer.clear();
-            }
-        }
-
-        if (!buffer.empty())
-            km::sortedlist::util::print_query_results(query_skmer_batch(buffer), os);
+        query_file(*this, m_manip, filename, os);
     }
 
 private:
@@ -1734,19 +1583,9 @@ private:
             return span_of(b);
         std::lock_guard<std::mutex> lock(*m_load_mtx);
         if (!m_loaded[b].load(std::memory_order_relaxed)) {
-            const uint64_t n {m_count[b]};
-            m_cache_pairs[b].resize(n);
-            m_cache_sizes[b].resize(2 * n);
-            if (n) {
-                m_in.clear(); // drop any EOF/fail flag from a previous read
-                m_in.seekg(m_byte_offset[b], std::ios::beg);
-                m_in.read(reinterpret_cast<char*>(m_cache_pairs[b].data()),
-                          static_cast<std::streamsize>(n * 2 * sizeof(kuint)));
-                m_in.read(reinterpret_cast<char*>(m_cache_sizes[b].data()),
-                          static_cast<std::streamsize>(2 * n));
-                if (m_in.fail())
-                    throw std::runtime_error("Error reading bucket payload from sorted skmer list");
-            }
+            if (!VirtualSkmerSerializer<kuint>::read_payload(m_in, m_byte_offset[b], m_count[b],
+                                                             m_cache_pairs[b], m_cache_sizes[b]))
+                throw std::runtime_error("Error reading bucket payload from sorted skmer list");
             build_prefix_table(b);
             m_loaded[b].store(1, std::memory_order_release);
         }
@@ -1840,44 +1679,6 @@ private:
     std::unique_ptr<std::atomic<uint8_t>[]> m_loaded;
     std::unique_ptr<std::mutex> m_load_mtx; // serializes the first disk load of each bucket
 };
-
-
-// Minimal, width-agnostic view of a list-file header. Lets the CLI/query side read k/m and the
-// record width before instantiating a width-specific reader (the templates can't be chosen until
-// the width is known). V2/V3 files report store_width_bytes = 8 and quotient_bits = 0.
-struct ListHeaderInfo {
-    uint64_t k {0};
-    uint64_t m {0};
-    uint64_t count {0};
-    uint64_t n_buckets {1};
-    uint64_t store_width_bytes {8};
-    uint64_t quotient_bits {0};
-};
-
-inline ListHeaderInfo read_list_header(const std::string& filename) {
-    std::ifstream in(filename, std::ios::binary);
-    if (in.fail())
-        throw std::runtime_error("Error opening file for reading: " + filename);
-
-    uint64_t magic;
-    in.read(reinterpret_cast<char*>(&magic), sizeof(uint64_t));
-    if (in.fail())
-        throw std::runtime_error("Error reading magic number from file: " + filename);
-
-    km::sortedlist::util::require_v6_or_throw(magic, filename);
-
-    ListHeaderInfo info{};
-    in.read(reinterpret_cast<char*>(&info.k), sizeof(uint64_t));
-    in.read(reinterpret_cast<char*>(&info.m), sizeof(uint64_t));
-    in.read(reinterpret_cast<char*>(&info.count), sizeof(uint64_t));
-    in.read(reinterpret_cast<char*>(&info.n_buckets), sizeof(uint64_t));
-    in.read(reinterpret_cast<char*>(&info.store_width_bytes), sizeof(uint64_t));
-    in.read(reinterpret_cast<char*>(&info.quotient_bits), sizeof(uint64_t));
-    if (in.fail())
-        throw std::runtime_error("Error reading header from file: " + filename);
-    return info;
-}
-
 
 } // namespace sortedlist
 } // namespace km

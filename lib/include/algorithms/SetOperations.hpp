@@ -1,22 +1,23 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <iostream>
 #include <fstream>
 #include <map>
-#include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <io/Skmer.hpp>
@@ -84,57 +85,8 @@ struct SetSizes {
     uint64_t only_b {0};  // |B \ A|
     uint64_t uni() const { return inter + only_a + only_b; }      // |A ∪ B|
     uint64_t sym_diff() const { return only_a + only_b; }         // |A △ B| = |A∪B| - |A∩B|
+    SetSizes operator+(const SetSizes& o) const { return {inter + o.inter, only_a + o.only_a, only_b + o.only_b}; }
 };
-
-// Advance `i` to the first index >= i whose record carries a valid k-mer at column `c` (or `n`).
-template<typename store>
-inline size_t set_next_valid(const km::SkmerManipulator<store>& cmp,
-                             const km::Skmer<store>* L, size_t n, size_t i, uint64_t c) {
-    while (i < n && !cmp.has_valid_kmer(L[i], c)) ++i;
-    return i;
-}
-
-// Counting-sort a span's record indices into per-column groups: on return, column c's records are
-// idx[off[c] .. off[c+1]) in ascending index order (== ascending k-mer order at column c, the sorted
-// invariant). Replaces re-scanning the whole span from 0 for each column (the former set_next_valid
-// hole-scan, (k-m+1)x over the span) with one O(span) bucketing pass + direct per-column walks.
-// `Filtered` (compile-time): when true, records with drop[i]!=0 are excluded entirely — the xor/diff
-// identical-record fast-path (mark_identical_records) marks the record pairs whose every k-mer is in the
-// intersection, which symmetric_difference/difference discard; skipping them keeps the surviving
-// only_a/only_b k-mers (and hence the result) byte-identical. `Filtered=false` (the default for union,
-// intersection and every existing caller) compiles to the ORIGINAL loop with no per-record test and no
-// `drop` access — same codegen as before this fast-path existed, so those paths cannot regress.
-template<bool Filtered = false, typename store, typename View>
-inline void build_column_csr(const km::SkmerManipulator<store>& cmp,
-                             const View& L, size_t n, uint64_t ncols,
-                             std::vector<uint32_t>& idx, std::vector<uint32_t>& off,
-                             const char* drop = nullptr) {
-    // Pass 1 — per-column counts via a difference array. A record valid at columns [s, hi] contributes
-    // +1 to each; instead of the old per-column loop (O(hi-s+1), i.e. O(total k-mers) since A/B records
-    // are full super-k-mers spanning many columns) apply it in O(1) as +1 at s and -1 at hi+1, then a
-    // single prefix sum. The resulting CSR offsets `off` (and thus `idx`) are byte-identical.
-    thread_local std::vector<int64_t> col_diff;
-    col_diff.assign(ncols + 1, 0);
-    for (size_t i {0}; i < n; ++i) {
-        if constexpr (Filtered) { if (drop[i]) continue; }   // xor/diff fast-path: excluded both-k-mers
-        const auto [s, e] {cmp.valid_kmer_bounds_of(L.pref(i), L.suff(i))};
-        if (e < s) continue;                       // no valid k-mer (unsigned: a wrapped s>e is skipped)
-        const uint64_t hi {e < ncols ? e : ncols - 1};
-        ++col_diff[s];
-        --col_diff[hi + 1];
-    }
-    off.assign(ncols + 1, 0);
-    int64_t running {0};
-    for (uint64_t c {0}; c < ncols; ++c) { running += col_diff[c]; off[c + 1] = off[c] + static_cast<uint32_t>(running); }
-    idx.resize(off[ncols]);
-    std::vector<uint32_t> cur(off.begin(), off.end() - 1);
-    for (size_t i {0}; i < n; ++i) {
-        if constexpr (Filtered) { if (drop[i]) continue; }
-        const auto [s, e] {cmp.valid_kmer_bounds_of(L.pref(i), L.suff(i))};
-        if (e < s) continue;
-        for (uint64_t c {s}; c <= e && c < ncols; ++c) idx[cur[c]++] = static_cast<uint32_t>(i);
-    }
-}
 
 // XOR/diff fast-path: a record present byte-identically in BOTH A and B contributes only k-mers that
 // are in both lists (the intersection) — which symmetric_difference and difference discard. Such record
@@ -257,95 +209,202 @@ struct CountSink {
     void both  (const km::Skmer<store>&, uint64_t) { ++n_inter; }
 };
 
-// Sink that materializes the selected relation(s): each kept k-mer becomes a single-k-mer skmer
-// (get_skmer_of_kmer) appended to `out`. The manipulator is held by non-const reference because
-// get_skmer_of_kmer is non-const. `col_count` (optional): per-column count of kept k-mers, filled as
-// they are emitted (merge_columns visits columns in order, k-mers ascending within each), so its
-// prefix sum gives the contiguous per-column blocks of `out` — handed to the re-compaction so it can
-// skip re-discovering the column layout (see generate_sorted_list_from_enumeration's col_offsets).
+// The k-mers one worker keeps for one output relation in the current bucket, and their re-compaction.
+// Each kept k-mer is a single-k-mer skmer; `col_count` counts them per column. merge_columns visits
+// columns in order, k-mers ascending within each, so the prefix sum of `col_count` gives the
+// contiguous per-column blocks of `kmers` -- handed to the re-compaction so it can skip
+// re-discovering the column layout (see generate_sorted_list_from_enumeration's col_offsets).
+//
+// Every output relation has its OWN recompactor: generate_sorted_list_from_enumeration reuses internal
+// scratch, and re-compacting another relation's enumeration in between perturbs the next result for
+// wide/many-column records. A dedicated one sees the same bucket-ordered sequence whether the relation
+// is produced alone (materialize_setop) or with others (multi_setop), so the files are byte-identical.
+template<typename store>
+struct RelationBuffer {
+    std::vector<km::Skmer<store>> kmers;
+    std::vector<uint64_t> col_count, col_offsets;
+    SortedVirtualSkmerList<store> compactor;
+
+    RelationBuffer(uint64_t k, uint64_t m, uint64_t b) : col_count(k - m + 1), compactor(k, m, b) {}
+
+    void clear() {
+        kmers.clear();
+        std::fill(col_count.begin(), col_count.end(), 0);
+    }
+    void push(const km::Skmer<store>& s, uint64_t c) { kmers.push_back(s); ++col_count[c]; }
+
+    // The bucket's records, moved out: the writer must own them (it may hold them until earlier
+    // buckets drain, past this worker's next bucket), and everything here is refilled on that bucket.
+    std::vector<km::Skmer<store>> take_payload(bool no_compact) {
+        if (kmers.empty()) return {};
+        if (no_compact) {
+            // Sort the single-k-mer skmers by skmer order (Skmer::operator< on m_pair) and write
+            // them as-is -- no super-k-mer assembly. Same k-mer set, more records.
+            std::sort(kmers.begin(), kmers.end());
+            return std::move(kmers);
+        }
+        col_offsets.assign(1, 0);
+        for (const uint64_t n : col_count) col_offsets.push_back(col_offsets.back() + n);
+        compactor.generate_sorted_list_from_enumeration(kmers, /*greedy_chain*/ true, &col_offsets);
+        return compactor.take_list();
+    }
+};
+
+// Sink that materializes the selected relation(s) into one output: each kept k-mer becomes a
+// single-k-mer skmer (get_skmer_of_kmer). The manipulator is held by non-const reference because
+// get_skmer_of_kmer is non-const.
 template<typename store>
 struct CollectSink {
     km::SkmerManipulator<store>& manip;
-    std::vector<km::Skmer<store>>& out;
+    RelationBuffer<store>& out;
     bool keep_inter, keep_only_a, keep_only_b;
-    std::vector<uint64_t>* col_count {nullptr};
-    void only_a(const km::Skmer<store>& r, uint64_t c) { if (keep_only_a) { out.push_back(manip.get_skmer_of_kmer(r, c)); if (col_count) ++(*col_count)[c]; } }
-    void only_b(const km::Skmer<store>& r, uint64_t c) { if (keep_only_b) { out.push_back(manip.get_skmer_of_kmer(r, c)); if (col_count) ++(*col_count)[c]; } }
-    void both  (const km::Skmer<store>& r, uint64_t c) { if (keep_inter)  { out.push_back(manip.get_skmer_of_kmer(r, c)); if (col_count) ++(*col_count)[c]; } }
+    void only_a(const km::Skmer<store>& r, uint64_t c) { if (keep_only_a) out.push(manip.get_skmer_of_kmer(r, c), c); }
+    void only_b(const km::Skmer<store>& r, uint64_t c) { if (keep_only_b) out.push(manip.get_skmer_of_kmer(r, c), c); }
+    void both  (const km::Skmer<store>& r, uint64_t c) { if (keep_inter)  out.push(manip.get_skmer_of_kmer(r, c), c); }
 };
 
-// Read bucket `b`'s payload from `R` into `dst` through a caller-owned file handle `fh`. This is the
-// thread-safe alternative to R.load_bucket(b)/release_bucket(b) for the parallel set ops: each worker
-// owns its own ifstream so positional reads on different buckets don't race, and dst is a reused
-// per-worker buffer freed at the end (the shared bucket() cache, by contrast, never evicts and its
-// release path is not thread-safe). Mirrors the seek+read in BucketedSkmerListReader::bucket().
 // Per-worker split payload buffers (VSKMER_6: `n` pairs then `n` size byte-pairs). Kept as two
 // vectors so the merge can walk pairs only and the column CSR sizes only.
 template<typename store>
 struct BucketBuffers {
     std::vector<typename km::Skmer<store>::pair> pairs;
     std::vector<uint8_t> sizes;
+    size_t size() const { return pairs.size(); }
     SkmerSpan<store> span() const {
         return SkmerSpan<store>{pairs.data(), sizes.data(), static_cast<int64_t>(pairs.size())};
     }
 };
 
+// One worker's private reading and merging state over a pair of lists. This is the thread-safe
+// alternative to load_bucket(b)/release_bucket(b) for the parallel set ops: each worker owns its own
+// ifstreams so positional reads on different buckets don't race, and its buffers are reused from
+// bucket to bucket (the shared bucket() cache, by contrast, never evicts and its release path is not
+// thread-safe). Neither copyable nor movable (the manipulator owns raw mask arrays).
 template<typename store>
-inline void read_bucket_into(const BucketedSkmerListReader<store>& R, std::ifstream& fh,
-                             uint64_t b, BucketBuffers<store>& dst) {
-    const uint64_t cnt {R.bucket_count(b)};
-    dst.pairs.resize(cnt);
-    dst.sizes.resize(2 * cnt);
-    if (cnt) {
-        fh.clear();                                  // drop any EOF/fail flag from a previous read
-        fh.seekg(R.bucket_byte_offset(b), std::ios::beg);
-        fh.read(reinterpret_cast<char*>(dst.pairs.data()),
-                static_cast<std::streamsize>(cnt * 2 * sizeof(store)));
-        fh.read(reinterpret_cast<char*>(dst.sizes.data()), static_cast<std::streamsize>(2 * cnt));
-        if (fh.fail())
+struct BucketPairWorker {
+    const BucketedSkmerListReader<store>& A;
+    const BucketedSkmerListReader<store>& B;
+    km::SkmerManipulator<store> manip;
+    std::ifstream fhA, fhB;
+    BucketBuffers<store> a, b;
+    std::vector<char> dropA, dropB;   // identical-record marks (see mark_identical_records)
+
+    BucketPairWorker(const BucketedSkmerListReader<store>& A_, const BucketedSkmerListReader<store>& B_)
+        : A(A_), B(B_), manip(A_.k(), A_.m(), A_.quotient_bits())
+        , fhA(A_.path(), std::ios::binary), fhB(B_.path(), std::ios::binary) {
+        if (fhA.fail() || fhB.fail())
+            throw std::runtime_error("set operation: cannot open input list for parallel read");
+    }
+    BucketPairWorker(const BucketPairWorker&) = delete;
+
+    void read(uint64_t bucket) {
+        read_one(A, fhA, bucket, a);
+        read_one(B, fhB, bucket, b);
+    }
+
+    size_t records() const { return a.size() + b.size(); }
+
+    // Mark the record pairs identical in A and B; returns their number. With `dropped_kmers`, their
+    // k-mer count is added to it.
+    size_t mark_identical(uint64_t* dropped_kmers = nullptr) {
+        return mark_identical_records<store>(a.span(), a.size(), b.span(), b.size(), dropA, dropB,
+                                             &manip, manip.k - manip.m + 1, dropped_kmers);
+    }
+
+    // Merge the bucket pair into `sink`, without the marked records when `drop` is set.
+    template<typename Sink>
+    void merge(Sink& sink, bool drop = false) {
+        merge_columns<store>(manip, a.span(), a.size(), b.span(), b.size(), sink,
+                             drop ? dropA.data() : nullptr, drop ? dropB.data() : nullptr);
+    }
+
+private:
+    static void read_one(const BucketedSkmerListReader<store>& R, std::ifstream& fh, uint64_t bucket,
+                         BucketBuffers<store>& dst) {
+        if (!VirtualSkmerSerializer<store>::read_payload(fh, R.bucket_byte_offset(bucket), R.bucket_count(bucket),
+                                                         dst.pairs, dst.sizes))
             throw std::runtime_error("Error reading bucket payload during set operation");
     }
+};
+
+// Run fn(bucket, tid, worker) on every bucket pair, in parallel across `nthr` workers (dynamic
+// scheduling). Each worker holds only its current bucket pair, so peak RAM stays at ~nthr bucket pairs
+// rather than the whole lists. The first exception stops the remaining buckets, calls `on_error` (to
+// unblock workers waiting on a writer) and is rethrown once every worker has stopped.
+template<typename store, typename Fn, typename OnError>
+inline void for_each_bucket_pair(const BucketedSkmerListReader<store>& A, const BucketedSkmerListReader<store>& B,
+                                 unsigned nthr, Fn&& fn, OnError&& on_error) {
+    std::deque<BucketPairWorker<store>> workers;     // deque: never relocates its elements
+    for (unsigned t {0}; t < nthr; ++t) workers.emplace_back(A, B);
+    std::atomic<bool> failed {false};
+    std::exception_ptr eptr;
+    std::mutex err_mtx;
+    parallel_for_dynamic(A.n_buckets(), nthr, [&](uint64_t i, unsigned tid) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        try {
+            fn(i, tid, workers[tid]);
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(err_mtx);
+                if (!eptr) eptr = std::current_exception();
+            }
+            failed.store(true, std::memory_order_relaxed);
+            on_error();
+        }
+    });
+    if (eptr) std::rethrow_exception(eptr);
 }
 
-// Serializes the per-bucket result payloads to `out` in strictly increasing bucket-id order while the
-// workers finish in arbitrary order. The on-disk directory stores only per-bucket counts (the reader
+// Writes the result lists of a set operation, one file per output relation, each reusing the inputs'
+// bucket layout. The per-bucket payloads are emitted in strictly increasing bucket-id order while the
+// workers finish in arbitrary order: the on-disk directory stores only per-bucket counts (the reader
 // derives byte offsets by prefix sum), so payloads MUST be physically contiguous in bucket order.
-// Out-of-order completions are buffered in `ready`; `cap` bounds how many completed-but-unwritten
-// buckets may be held (back-pressure), keeping peak extra RAM at ~cap × one bucket payload. A worker
-// whose bucket equals next_emit is always admitted, so the write frontier always advances (no
-// deadlock). `dir` and `total_records` are filled here, under the lock, as buckets drain in order.
+//
+// A worker submits a *bundle* -- one payload per output file for that bucket. Out-of-order bundles are
+// buffered in `ready`; `cap` bounds how many completed-but-unwritten buckets may be held
+// (back-pressure), keeping peak extra RAM at ~cap x one bucket. A worker whose bucket equals next_emit
+// is always admitted, so the write frontier always advances (no deadlock). One frontier is shared by
+// all files, hence a single back-pressure dimension to reason about.
 template<typename store>
-struct OrderedPayloadWriter {
-    std::ofstream& out;
-    std::vector<BucketDirEntry>& dir;
-    const std::string& out_path;
-    const size_t cap;
-    std::mutex mtx;
-    std::condition_variable cv;
-    std::map<uint64_t, std::vector<km::Skmer<store>>> ready;
-    uint64_t next_emit {0};
-    uint64_t total_records {0};   // virtual skmers written (what the reader offsets on)
-    bool aborted {false};
+class OrderedPayloadWriter {
+public:
+    using Bundle = std::vector<std::vector<km::Skmer<store>>>;
 
-    OrderedPayloadWriter(std::ofstream& o, std::vector<BucketDirEntry>& d,
-                         const std::string& path, size_t capacity)
-        : out(o), dir(d), out_path(path), cap(capacity) {}
+    // Opens every file, writes its header and prepares its directory with every bucket's phi-minimizer
+    // lower bound (empty buckets included, so routing covers the whole space).
+    OrderedPayloadWriter(const BucketedSkmerListReader<store>& A, const std::vector<std::string>& paths,
+                         size_t capacity) : cap(capacity) {
+        std::vector<BucketDirEntry> dir(A.n_buckets());
+        for (uint64_t i {0}; i < dir.size(); ++i) dir[i] = BucketDirEntry{ A.bucket_lower(i), 0 };
+        for (const std::string& path : paths) {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            if (out.fail())
+                throw std::runtime_error("Error opening output file for writing: " + path);
+            VirtualSkmerSerializer<store>::write_header(out, A.k(), A.m(), /*count*/ 0, dir.size(),
+                                                        sizeof(store), A.quotient_bits());
+            if (out.fail())
+                throw std::runtime_error("Error writing header to file: " + path);
+            files.push_back({std::move(out), path, dir});
+        }
+    }
 
-    // Hand bucket `bucket_id`'s payload to the writer. Empty payloads are submitted too, so an empty
-    // bucket still advances the write frontier and gets dir[id].count = 0. Throws (out of the calling
-    // worker) on a write error; the caller catches, records it, and calls abort().
-    void submit(uint64_t bucket_id, std::vector<km::Skmer<store>>&& payload) {
+    // Hand bucket `bucket_id`'s payloads to the writer. Empty payloads are submitted too, so an empty
+    // bucket still advances the write frontier and keeps count = 0. Throws (out of the calling worker)
+    // on a write error; the caller then calls abort().
+    void submit(uint64_t bucket_id, Bundle&& bundle) {
         std::unique_lock<std::mutex> lock(mtx);
         cv.wait(lock, [&]{ return aborted || ready.size() < cap || bucket_id == next_emit; });
         if (aborted) return;
-        ready.emplace(bucket_id, std::move(payload));
+        ready.emplace(bucket_id, std::move(bundle));
         while (!ready.empty() && ready.begin()->first == next_emit) {
-            std::vector<km::Skmer<store>>& p {ready.begin()->second};
-            dir[next_emit].count = p.size();
-            total_records += p.size();
-            VirtualSkmerSerializer<store>::append_payload(out, p);
-            if (out.fail())
-                throw std::runtime_error("Error writing skmers to file: " + out_path);
+            const Bundle& payloads {ready.begin()->second};
+            for (size_t f {0}; f < files.size(); ++f) {
+                files[f].dir[next_emit].count = payloads[f].size();
+                files[f].total_records += payloads[f].size();
+                VirtualSkmerSerializer<store>::append_payload(files[f].out, payloads[f]);
+                if (files[f].out.fail())
+                    throw std::runtime_error("Error writing skmers to file: " + files[f].path);
+            }
             ready.erase(ready.begin());
             ++next_emit;
         }
@@ -357,6 +416,32 @@ struct OrderedPayloadWriter {
         { std::lock_guard<std::mutex> lock(mtx); aborted = true; }
         cv.notify_all();
     }
+
+    // Patch the counts and directories once every bucket has been submitted.
+    void finish() {
+        for (File& f : files) {
+            VirtualSkmerSerializer<store>::patch_directory(f.out, f.dir);
+            VirtualSkmerSerializer<store>::patch_count(f.out, f.total_records);
+            if (f.out.fail())
+                throw std::runtime_error("Error patching header/directory in file: " + f.path);
+            f.out.close();
+        }
+    }
+
+private:
+    struct File {
+        std::ofstream out;
+        std::string path;
+        std::vector<BucketDirEntry> dir;
+        uint64_t total_records {0};   // virtual skmers written (what the reader offsets on)
+    };
+    std::vector<File> files;
+    const size_t cap;
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::map<uint64_t, Bundle> ready;
+    uint64_t next_emit {0};
+    bool aborted {false};
 };
 
 // Reject inputs the direct merge can't align. k and m must match for k-mers/columns to be comparable
@@ -382,145 +467,65 @@ inline void check_compatible(const BucketedSkmerListReader<store>& A,
                 "rebuild both with identical parameters");
 }
 
-// One merge pass over both lists, counting the three relations. Buckets are independent, so they are
-// processed in parallel across `nthreads` workers (dynamic scheduling); each worker reads its buckets
-// through its own file handles into reused buffers freed at the end, so peak RAM stays at ~nthreads
-// bucket pairs rather than the whole lists. Per-worker counts are summed after the join — order does
-// not matter for a count, so the result is identical to the sequential pass for any thread count.
+// The identical-record skip costs ~O(records) and saves ~O(dropped x (k-m)) of column-merge work, so it
+// only pays above an overlap threshold, worst at narrow widths (most records, cheapest merge). The drop
+// fraction is a global property of the (A,B) pair (stable across buckets) and no realistic config sits
+// near the threshold, so a small sample of the first buckets decides reliably.
+inline bool dedup_pays(uint64_t dropped, uint64_t records, uint64_t k_minus_m) {
+    constexpr double DEDUP_GAMMA {5.0};
+    return 2.0 * static_cast<double>(dropped) * static_cast<double>(k_minus_m)
+           >= DEDUP_GAMMA * static_cast<double>(records);
+}
+
+template<typename store>
+inline uint64_t total_records(const BucketedSkmerListReader<store>& A, const BucketedSkmerListReader<store>& B) {
+    uint64_t total {0};
+    for (uint64_t i {0}; i < A.n_buckets(); ++i) total += A.bucket_count(i) + B.bucket_count(i);
+    return total;
+}
+
+// One merge pass over both lists, counting the three relations. Per-worker counts are summed after the
+// join -- order does not matter for a count, so the result is identical for any thread count.
 //
-// Two implementations behind one entry point: `set_sizes_plain` (the original drop-free merge) and
-// `set_sizes_dedup` (the identical-record fast-path). They are SEPARATE functions, not one parametrized
-// loop, because counting is so cheap that folding both into one body measurably slows the no-drop path
-// (bigger function, worse codegen). `set_sizes` probes the overlap once and dispatches.
-
-// Original drop-free counting merge.
-template<typename store>
-inline SetSizes set_sizes_plain(BucketedSkmerListReader<store>& A, BucketedSkmerListReader<store>& B,
+// `Dedup` (chosen by set_sizes) drops the record pairs byte-identical in A and B (their k-mers are all
+// intersection) and adds their k-mer count straight into `inter`, so the counts are unchanged. It is a
+// compile-time flag because counting is so cheap that carrying the skip in the plain loop measurably
+// slows it (bigger function, worse codegen).
+template<bool Dedup, typename store>
+inline SetSizes count_relations(const BucketedSkmerListReader<store>& A, const BucketedSkmerListReader<store>& B,
                                 unsigned nthr) {
-    const uint64_t k {A.k()}, m {A.m()}, b {A.quotient_bits()}, nb {A.n_buckets()};
-    std::vector<std::unique_ptr<km::SkmerManipulator<store>>> manips;   // owns raw masks: not movable
     std::vector<CountSink<store>> sinks(nthr);
-    std::vector<BucketBuffers<store>> bufA(nthr), bufB(nthr);
-    std::vector<std::ifstream> fhA, fhB;
-    manips.reserve(nthr); fhA.reserve(nthr); fhB.reserve(nthr);
-    for (unsigned t {0}; t < nthr; ++t) {
-        manips.push_back(std::make_unique<km::SkmerManipulator<store>>(k, m, b));
-        fhA.emplace_back(A.path(), std::ios::binary);
-        fhB.emplace_back(B.path(), std::ios::binary);
-        if (fhA[t].fail() || fhB[t].fail())
-            throw std::runtime_error("set operation: cannot open input list for parallel read");
-    }
-    std::atomic<bool> failed {false};
-    std::exception_ptr eptr;
-    std::mutex err_mtx;
-    parallel_for_dynamic(nb, nthr, [&](uint64_t i, unsigned tid) {
-        if (failed.load(std::memory_order_relaxed)) return;
-        try {
-            read_bucket_into<store>(A, fhA[tid], i, bufA[tid]);
-            read_bucket_into<store>(B, fhB[tid], i, bufB[tid]);
-            merge_columns<store>(*manips[tid], bufA[tid].span(), bufA[tid].pairs.size(),
-                                 bufB[tid].span(), bufB[tid].pairs.size(), sinks[tid]);
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(err_mtx);
-            if (!eptr) eptr = std::current_exception();
-            failed.store(true, std::memory_order_relaxed);
-        }
-    });
-    if (eptr) std::rethrow_exception(eptr);
+    for_each_bucket_pair<store>(A, B, nthr, [&](uint64_t i, unsigned tid, BucketPairWorker<store>& w) {
+        w.read(i);
+        if constexpr (Dedup) w.merge(sinks[tid], w.mark_identical(&sinks[tid].n_inter) != 0);
+        else                 w.merge(sinks[tid]);
+    }, []{});
     SetSizes total;
-    for (unsigned t {0}; t < nthr; ++t) {
-        total.inter  += sinks[t].n_inter;
-        total.only_a += sinks[t].n_only_a;
-        total.only_b += sinks[t].n_only_b;
+    for (const CountSink<store>& s : sinks) {
+        total.inter  += s.n_inter;
+        total.only_a += s.n_only_a;
+        total.only_b += s.n_only_b;
     }
     return total;
 }
 
-// Identical-record fast-path counting merge (caller probed the overlap and chose this). Drops the
-// record pairs byte-identical in A and B (their k-mers are all intersection) and adds their k-mer count
-// straight into `inter`, so the three counts — and every derived cardinality — are unchanged.
-template<typename store>
-inline SetSizes set_sizes_dedup(BucketedSkmerListReader<store>& A, BucketedSkmerListReader<store>& B,
-                                unsigned nthr) {
-    const uint64_t k {A.k()}, m {A.m()}, b {A.quotient_bits()}, nb {A.n_buckets()};
-    const uint64_t ncols {k - m + 1};
-    std::vector<std::unique_ptr<km::SkmerManipulator<store>>> manips;
-    std::vector<CountSink<store>> sinks(nthr);
-    std::vector<BucketBuffers<store>> bufA(nthr), bufB(nthr);
-    std::vector<std::vector<char>> dropA(nthr), dropB(nthr);
-    std::vector<uint64_t> dropped_inter(nthr, 0);   // intersection k-mers carried by dropped identical records
-    std::vector<std::ifstream> fhA, fhB;
-    manips.reserve(nthr); fhA.reserve(nthr); fhB.reserve(nthr);
-    for (unsigned t {0}; t < nthr; ++t) {
-        manips.push_back(std::make_unique<km::SkmerManipulator<store>>(k, m, b));
-        fhA.emplace_back(A.path(), std::ios::binary);
-        fhB.emplace_back(B.path(), std::ios::binary);
-        if (fhA[t].fail() || fhB[t].fail())
-            throw std::runtime_error("set operation: cannot open input list for parallel read");
-    }
-    std::atomic<bool> failed {false};
-    std::exception_ptr eptr;
-    std::mutex err_mtx;
-    parallel_for_dynamic(nb, nthr, [&](uint64_t i, unsigned tid) {
-        if (failed.load(std::memory_order_relaxed)) return;
-        try {
-            read_bucket_into<store>(A, fhA[tid], i, bufA[tid]);
-            read_bucket_into<store>(B, fhB[tid], i, bufB[tid]);
-            const char* dpa {nullptr};
-            const char* dpb {nullptr};
-            if (mark_identical_records<store>(bufA[tid].span(), bufA[tid].pairs.size(),
-                    bufB[tid].span(), bufB[tid].pairs.size(), dropA[tid], dropB[tid],
-                    manips[tid].get(), ncols, &dropped_inter[tid]))
-            { dpa = dropA[tid].data(); dpb = dropB[tid].data(); }
-            merge_columns<store>(*manips[tid], bufA[tid].span(), bufA[tid].pairs.size(),
-                                 bufB[tid].span(), bufB[tid].pairs.size(), sinks[tid], dpa, dpb);
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(err_mtx);
-            if (!eptr) eptr = std::current_exception();
-            failed.store(true, std::memory_order_relaxed);
-        }
-    });
-    if (eptr) std::rethrow_exception(eptr);
-    SetSizes total;
-    for (unsigned t {0}; t < nthr; ++t) {
-        total.inter  += sinks[t].n_inter + dropped_inter[t];   // merged both-k-mers + dropped pairs' k-mers
-        total.only_a += sinks[t].n_only_a;
-        total.only_b += sinks[t].n_only_b;
-    }
-    return total;
-}
-
-// Count entry point: probe the overlap once on a small cache-warm bucket prefix, then dispatch. The
-// identical-record skip only pays above an overlap threshold (f·(k-m) ≥ DEDUP_GAMMA, worst at narrow
-// widths, where records are many and the merge is cheapest); below it, run the original lean path. The
-// drop fraction is a global property of the pair (stable across buckets) and no realistic config sits
-// near the threshold, so a tiny prefix decides reliably; the probe is wasted only when off (negligible).
+// Count entry point: probe the overlap once on a small cache-warm bucket prefix, then dispatch (see
+// dedup_pays). The probe is wasted only when the skip is off (negligible).
 template<typename store>
 inline SetSizes set_sizes(BucketedSkmerListReader<store>& A, BucketedSkmerListReader<store>& B,
                           unsigned nthreads = 8) {
     check_compatible(A, B);
     const unsigned nthr {std::max(1u, nthreads)};
-    const uint64_t k {A.k()}, m {A.m()}, nb {A.n_buckets()};
-
-    uint64_t total_rec {0};
-    for (uint64_t bi {0}; bi < nb; ++bi) total_rec += A.bucket_count(bi) + B.bucket_count(bi);
-    const uint64_t sample_target {std::max<uint64_t>(uint64_t{1} << 12, total_rec / 2048)};
-    constexpr double DEDUP_GAMMA {5.0};
-    std::ifstream pa(A.path(), std::ios::binary), pb(B.path(), std::ios::binary);
-    if (pa.fail() || pb.fail())
-        throw std::runtime_error("set operation: cannot open input list for parallel read");
-    uint64_t pr {0}, pd {0};
-    BucketBuffers<store> pba, pbb;
-    std::vector<char> pda, pdb;
-    for (uint64_t i {0}; i < nb && pr < sample_target; ++i) {
-        read_bucket_into<store>(A, pa, i, pba);
-        read_bucket_into<store>(B, pb, i, pbb);
-        pd += mark_identical_records<store>(pba.span(), pba.pairs.size(), pbb.span(), pbb.pairs.size(), pda, pdb);
-        pr += pba.pairs.size() + pbb.pairs.size();
+    const uint64_t sample_target {std::max<uint64_t>(uint64_t{1} << 12, total_records(A, B) / 2048)};
+    BucketPairWorker<store> probe(A, B);
+    uint64_t records {0}, dropped {0};
+    for (uint64_t i {0}; i < A.n_buckets() && records < sample_target; ++i) {
+        probe.read(i);
+        dropped += probe.mark_identical();
+        records += probe.records();
     }
-    const bool do_dedup {pr != 0 && (2.0 * static_cast<double>(pd) * static_cast<double>(k - m)
-                                     >= DEDUP_GAMMA * static_cast<double>(pr))};
-    return do_dedup ? set_sizes_dedup<store>(A, B, nthr) : set_sizes_plain<store>(A, B, nthr);
+    return records != 0 && dedup_pays(dropped, records, A.k() - A.m())
+        ? count_relations<true, store>(A, B, nthr) : count_relations<false, store>(A, B, nthr);
 }
 
 // Materialize the selected relation(s) into a VSKMER_4 file reusing the inputs' bucket layout, and
@@ -547,183 +552,82 @@ inline uint64_t materialize_setop(BucketedSkmerListReader<store>& A, BucketedSkm
                                   bool keep_inter, bool keep_only_a, bool keep_only_b,
                                   bool no_compact = false, unsigned nthreads = 8) {
     check_compatible(A, B);
-    const uint64_t k {A.k()}, m {A.m()}, b {A.quotient_bits()}, nb {A.n_buckets()};
+    const uint64_t kmm {A.k() - A.m()};
     const unsigned nthr {std::max(1u, nthreads)};
 
-    std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
-    if (out.fail())
-        throw std::runtime_error("Error opening output file for writing: " + out_path);
-    VirtualSkmerSerializer<store>::write_header(out, k, m, /*count*/ 0, nb, sizeof(store), b);
-    if (out.fail())
-        throw std::runtime_error("Error writing header to file: " + out_path);
-
-    // Directory carries every bucket's φ-minimizer lower bound (empty buckets included, so routing
-    // covers the whole space); counts are patched in by the ordered writer as buckets drain in order.
-    std::vector<BucketDirEntry> dir(nb);
-    for (uint64_t i {0}; i < nb; ++i)
-        dir[i] = BucketDirEntry{ A.bucket_lower(i), 0 };
+    // 2 x nthreads buffered buckets are ample headroom over the nthreads in flight.
+    OrderedPayloadWriter<store> writer(A, {out_path}, static_cast<size_t>(nthr) * 2 + 1);
 
     // Per-worker state, allocated once and reused across the buckets each worker happens to process.
-    // The manipulator and the re-compaction worker own raw mask arrays and are not safely movable, so
-    // they live behind unique_ptr (the vector never relocates them). The merge's CSR scratch is
-    // thread_local inside merge_columns, so it is already per-worker.
-    std::vector<std::unique_ptr<km::SkmerManipulator<store>>> manips;
-    std::vector<std::unique_ptr<SortedVirtualSkmerList<store>>> subs;
-    std::vector<std::vector<km::Skmer<store>>> collected(nthr);
-    std::vector<BucketBuffers<store>> bufA(nthr), bufB(nthr);
+    std::deque<RelationBuffer<store>> kept;                                // deque: never relocates
+    for (unsigned t {0}; t < nthr; ++t) kept.emplace_back(A.k(), A.m(), A.quotient_bits());
     std::vector<uint64_t> kmers(nthr, 0);   // result k-mers per worker (== the matching _size, summed)
-    // Per-worker scratch for the column-layout fast-path: col_count[tid] holds the per-column kept
-    // count (filled by the sink), prefix-summed into col_off[tid] and handed to the re-compaction so
-    // it skips re-scanning the enumeration for each column. k-m+1 columns.
-    const uint64_t kmm {k - m};
-    std::vector<std::vector<uint64_t>> col_count(nthr), col_off(nthr);
-    // Per-worker drop masks for the xor/diff identical-record fast-path (used only when keep_inter is
-    // false). Reused across this worker's buckets like the other scratch.
-    const bool drop_both {!keep_inter};
-    std::vector<std::vector<char>> dropA(nthr), dropB(nthr);
     std::vector<uint64_t> drop_dropped(nthr, 0), drop_records(nthr, 0);   // identical-record stats (telemetry)
-    std::vector<std::ifstream> fhA, fhB;
-    manips.reserve(nthr); subs.reserve(nthr); fhA.reserve(nthr); fhB.reserve(nthr);
-    for (unsigned t {0}; t < nthr; ++t) {
-        manips.push_back(std::make_unique<km::SkmerManipulator<store>>(k, m, b));
-        subs.push_back(std::make_unique<SortedVirtualSkmerList<store>>(k, m, b));
-        fhA.emplace_back(A.path(), std::ios::binary);
-        fhB.emplace_back(B.path(), std::ios::binary);
-        if (fhA[t].fail() || fhB[t].fail())
-            throw std::runtime_error("set operation: cannot open input list for parallel read");
-    }
 
-    // Workers finish out of order, but the count-only directory forces payloads to be written in
-    // bucket order. The writer buffers out-of-order completions and drains the contiguous prefix; its
-    // cap bounds the buffered payloads, so peak extra RAM is ~cap × one bucket payload. 2×nthreads is
-    // ample headroom over the nthreads buckets in flight without holding many big payloads at once.
-    OrderedPayloadWriter<store> writer(out, dir, out_path, static_cast<size_t>(nthr) * 2 + 1);
-
-    // Adaptive gate for the identical-record fast-path (drop_both = xor/diff only). The pass costs
-    // ~O(records) but only saves ~O(dropped × (k-m)) of column-merge work, so it pays only above an
-    // overlap threshold. Sample the first buckets, estimate the record drop fraction f, and keep
-    // deduping iff f·(k-m) ≥ DEDUP_GAMMA. This avoids the low-overlap regression at narrow widths (most
-    // records, cheapest per-column merge) while keeping the high-overlap win at every width. Dropping is
-    // always correctness-safe (it removes only intersection k-mers, which xor/diff discard), so the gate
-    // decision — and any monothread/parallel difference in it — changes only speed, never the output.
-    std::atomic<int> dedup_state {drop_both ? 0 : 2};      // 0=sampling, 1=on, 2=off
+    // Adaptive gate for the identical-record fast-path (xor/diff only, i.e. keep_inter is false): sample
+    // ~0.4% of the records, then keep deduping iff it pays (dedup_pays). Dropping is always
+    // correctness-safe (it removes only intersection k-mers, which xor/diff discard), so the gate
+    // decision -- and any monothread/parallel difference in it -- changes only speed, never the output.
+    const bool drop_both {!keep_inter};
+    enum { SAMPLING, DEDUP_ON, DEDUP_OFF };
+    std::atomic<int> dedup_state {drop_both ? SAMPLING : DEDUP_OFF};
     std::atomic<uint64_t> samp_rec {0}, samp_drop {0};
-    uint64_t total_rec {0};
-    if (drop_both) for (uint64_t bi {0}; bi < nb; ++bi) total_rec += A.bucket_count(bi) + B.bucket_count(bi);
-    // Sample a small prefix to estimate the drop fraction. The record drop fraction is a global property
-    // of the (A,B) pair (stable across buckets), so a tiny sample suffices; keeping it small bounds the
-    // dedup work spent before a low-overlap pair turns the fast-path OFF (no config sits near the gate
-    // threshold, so misclassification is not a risk). ~0.4% of records, floored for tiny inputs.
-    const uint64_t sample_target {std::max<uint64_t>(uint64_t{1} << 14, total_rec / 256)};
-    constexpr double DEDUP_GAMMA {5.0};
+    const uint64_t sample_target {std::max<uint64_t>(uint64_t{1} << 14, drop_both ? total_records(A, B) / 256 : 0)};
 
-    std::atomic<bool> failed {false};
-    std::exception_ptr eptr;
-    std::mutex err_mtx;
     detail::SetopPhaseTimers tmr;
     const bool timing {nthr == 1 && detail::setop_phase_timing_enabled()};
     using phase_clock = detail::SetopPhaseTimers::clock;
-    parallel_for_dynamic(nb, nthr, [&](uint64_t i, unsigned tid) {
-        if (failed.load(std::memory_order_relaxed)) return;
-        try {
-            const phase_clock::time_point t0 {timing ? phase_clock::now() : phase_clock::time_point{}};
-            read_bucket_into<store>(A, fhA[tid], i, bufA[tid]);
-            read_bucket_into<store>(B, fhB[tid], i, bufB[tid]);
-            std::vector<km::Skmer<store>>& col {collected[tid]};
-            col.clear();
-            std::vector<uint64_t>& cc {col_count[tid]};
-            cc.assign(kmm + 1, 0);
-            CollectSink<store> sink{*manips[tid], col, keep_inter, keep_only_a, keep_only_b, &cc};
-            const phase_clock::time_point t1 {timing ? phase_clock::now() : t0};
-            // xor/diff only: drop record pairs identical in A and B (all-intersection k-mers) before the
-            // merge. Output stays byte-identical (those k-mers are never emitted to col); the win is a
-            // smaller column merge, biggest when A and B overlap heavily (the merge-bound high-J regime).
-            // Timed inside the merge phase (it is merge work).
-            const char* dpa {nullptr};
-            const char* dpb {nullptr};
-            if (drop_both && dedup_state.load(std::memory_order_relaxed) != 2) {   // sampling or on
-                const size_t nrec {bufA[tid].pairs.size() + bufB[tid].pairs.size()};
-                const size_t nd {mark_identical_records<store>(bufA[tid].span(), bufA[tid].pairs.size(),
-                                                              bufB[tid].span(), bufB[tid].pairs.size(),
-                                                              dropA[tid], dropB[tid])};
-                if (nd) { dpa = dropA[tid].data(); dpb = dropB[tid].data(); }
-                drop_dropped[tid] += nd;
-                drop_records[tid] += nrec;
-                if (dedup_state.load(std::memory_order_relaxed) == 0) {            // still sampling: decide once
-                    const uint64_t r {samp_rec.fetch_add(nrec, std::memory_order_relaxed) + nrec};
-                    const uint64_t d {samp_drop.fetch_add(nd, std::memory_order_relaxed) + nd};
-                    if (r >= sample_target) {
-                        const int decision {2.0 * static_cast<double>(d) * static_cast<double>(kmm)
-                                            >= DEDUP_GAMMA * static_cast<double>(r) ? 1 : 2};
-                        int expected {0};
-                        dedup_state.compare_exchange_strong(expected, decision, std::memory_order_relaxed);
-                    }
-                }
+    const auto now = [timing] { return timing ? phase_clock::now() : phase_clock::time_point{}; };
+    for_each_bucket_pair<store>(A, B, nthr, [&](uint64_t i, unsigned tid, BucketPairWorker<store>& w) {
+        const auto t0 {now()};
+        w.read(i);
+        RelationBuffer<store>& out {kept[tid]};
+        out.clear();
+        CollectSink<store> sink{w.manip, out, keep_inter, keep_only_a, keep_only_b};
+        const auto t1 {now()};
+        // xor/diff only: drop record pairs identical in A and B (all-intersection k-mers) before the
+        // merge. Output stays byte-identical (those k-mers are never emitted); the win is a smaller
+        // column merge, biggest when A and B overlap heavily (the merge-bound high-J regime).
+        // Timed inside the merge phase (it is merge work).
+        size_t dropped {0};
+        if (dedup_state.load(std::memory_order_relaxed) != DEDUP_OFF) {
+            dropped = w.mark_identical();
+            drop_dropped[tid] += dropped;
+            drop_records[tid] += w.records();
+            if (dedup_state.load(std::memory_order_relaxed) == SAMPLING) {     // decide once
+                const uint64_t r {samp_rec.fetch_add(w.records(), std::memory_order_relaxed) + w.records()};
+                const uint64_t d {samp_drop.fetch_add(dropped, std::memory_order_relaxed) + dropped};
+                int expected {SAMPLING};
+                if (r >= sample_target)
+                    dedup_state.compare_exchange_strong(expected, dedup_pays(d, r, kmm) ? DEDUP_ON : DEDUP_OFF,
+                                                        std::memory_order_relaxed);
             }
-            merge_columns<store>(*manips[tid], bufA[tid].span(), bufA[tid].pairs.size(),
-                                 bufB[tid].span(), bufB[tid].pairs.size(), sink, dpa, dpb);
-            kmers[tid] += col.size();
-            const phase_clock::time_point t2 {timing ? phase_clock::now() : t0};
-
-            // The writer must own the payload (it may buffer it out of order until earlier buckets
-            // drain, past this worker's next bucket), so move it out rather than copy: col and the
-            // re-compaction worker's list are both refilled on the next bucket.
-            std::vector<km::Skmer<store>> payload;
-            if (!col.empty()) {
-                if (no_compact) {
-                    // Sort the single-k-mer skmers by skmer order (Skmer::operator< on m_pair) and
-                    // write them as-is — no super-k-mer assembly. Same k-mer set, more records.
-                    std::sort(col.begin(), col.end());
-                    payload = std::move(col);       // col is re-cleared at the top of the next bucket
-                } else {
-                    // Prefix-sum the per-column kept counts into contiguous block offsets so the
-                    // re-compaction reads each column's ids directly instead of re-scanning col.
-                    std::vector<uint64_t>& bo {col_off[tid]};
-                    bo.resize(kmm + 2);
-                    bo[0] = 0;
-                    for (uint64_t c {0}; c <= kmm; ++c) bo[c + 1] = bo[c] + cc[c];
-                    subs[tid]->generate_sorted_list_from_enumeration(col, /*greedy_chain*/ true, &bo);
-                    payload = subs[tid]->take_list();
-                }
-            }
-            const phase_clock::time_point t3 {timing ? phase_clock::now() : t0};
-            writer.submit(i, std::move(payload));   // empty payload still advances the write frontier
-            if (timing) {
-                const phase_clock::time_point t4 {phase_clock::now()};
-                tmr.read      += detail::SetopPhaseTimers::secs(t0, t1);
-                tmr.merge     += detail::SetopPhaseTimers::secs(t1, t2);
-                tmr.recompact += detail::SetopPhaseTimers::secs(t2, t3);
-                tmr.write     += detail::SetopPhaseTimers::secs(t3, t4);
-            }
-        } catch (...) {
-            {
-                std::lock_guard<std::mutex> lk(err_mtx);
-                if (!eptr) eptr = std::current_exception();
-            }
-            failed.store(true, std::memory_order_relaxed);
-            writer.abort();                         // unblock any worker waiting on the writer
         }
-    });
-    if (eptr) std::rethrow_exception(eptr);
+        w.merge(sink, dropped != 0);
+        kmers[tid] += out.kmers.size();
+        const auto t2 {now()};
+        typename OrderedPayloadWriter<store>::Bundle bundle(1);
+        bundle[0] = out.take_payload(no_compact);
+        const auto t3 {now()};
+        writer.submit(i, std::move(bundle));
+        if (timing) {
+            tmr.read      += detail::SetopPhaseTimers::secs(t0, t1);
+            tmr.merge     += detail::SetopPhaseTimers::secs(t1, t2);
+            tmr.recompact += detail::SetopPhaseTimers::secs(t2, t3);
+            tmr.write     += detail::SetopPhaseTimers::secs(t3, now());
+        }
+    }, [&]{ writer.abort(); });
     if (timing) tmr.report("materialize");
+    writer.finish();
 
-    VirtualSkmerSerializer<store>::patch_directory(out, dir);
-    VirtualSkmerSerializer<store>::patch_count(out, writer.total_records);
-    if (out.fail())
-        throw std::runtime_error("Error patching header/directory in file: " + out_path);
-    out.close();
-
-    uint64_t total_kmers {0};
-    for (unsigned t {0}; t < nthr; ++t) total_kmers += kmers[t];
-
+    const auto sum = [](const std::vector<uint64_t>& v) { return std::accumulate(v.begin(), v.end(), uint64_t{0}); };
     if (drop_both && std::getenv("SKLIB_SETOP_DROP_STATS")) {
-        uint64_t nd {0}, nr {0};
-        for (unsigned t {0}; t < nthr; ++t) { nd += drop_dropped[t]; nr += drop_records[t]; }
+        const uint64_t nd {sum(drop_dropped)}, nr {sum(drop_records)};
         std::cerr << "[setop-drop] dropped_records=" << nd << "  scanned_records=" << nr
                   << "  drop_frac=" << (nr ? 2.0 * static_cast<double>(nd) / static_cast<double>(nr) : 0.0)
-                  << "  (k-m)=" << (k - m) << "\n";
+                  << "  (k-m)=" << kmm << "\n";
     }
-    return total_kmers;
+    return sum(kmers);
 }
 
 // ---- public named operations (return the result k-mer count) ----
@@ -800,112 +704,27 @@ struct MultiSetOpResult {
 
 // Sink that fans each emitted k-mer out to every requested relation's buffer in one pass. A null
 // target means that relation is not materialized (its count is still kept). The single-k-mer skmer is
-// built once via get_skmer_of_kmer (a pure read of the manipulator's masks — verified side-effect
-// free, takes its argument by value) and copied into each target, so requesting union alongside a
-// partition costs one extract, not two. The symmetric difference A△B={only_a,only_b} is fed by the
-// same two emissions as A\B and B\A (it just receives both), exactly as the union is.
+// built once via get_skmer_of_kmer and copied into each target, so requesting union alongside a
+// partition costs one extract, not two.
 template<typename store>
 struct MultiCollectSink {
     km::SkmerManipulator<store>& manip;
-    std::vector<km::Skmer<store>>* inter;     // nullable: A∩B
-    std::vector<km::Skmer<store>>* uni;       // nullable: A∪B
-    std::vector<km::Skmer<store>>* diff_ab;   // nullable: A\B
-    std::vector<km::Skmer<store>>* diff_ba;   // nullable: B\A
-    std::vector<km::Skmer<store>>* sym;       // nullable: A△B (fed by both only_a and only_b)
-    // Per-column kept counts, one per buffer (non-null iff the buffer is). Each buffer is filled in
-    // column-major, k-mer-ascending order (merge_columns visits columns in order), so its prefix sum
-    // gives the contiguous per-column blocks the re-compaction needs (the idea-#1 fast-path).
-    std::vector<uint64_t>* cnt_inter {nullptr};
-    std::vector<uint64_t>* cnt_uni {nullptr};
-    std::vector<uint64_t>* cnt_ab {nullptr};
-    std::vector<uint64_t>* cnt_ba {nullptr};
-    std::vector<uint64_t>* cnt_sym {nullptr};
-    uint64_t n_inter {0}, n_only_a {0}, n_only_b {0};
+    RelationBuffer<store>* inter;     // nullable: A∩B
+    RelationBuffer<store>* uni;       // nullable: A∪B
+    RelationBuffer<store>* diff_ab;   // nullable: A\B
+    RelationBuffer<store>* diff_ba;   // nullable: B\A
+    RelationBuffer<store>* sym;       // nullable: A△B (fed by both only_a and only_b)
+    SetSizes sizes {};
 
-    void both(const km::Skmer<store>& r, uint64_t c) {
-        ++n_inter;
-        if (inter || uni) {
-            const km::Skmer<store> s {manip.get_skmer_of_kmer(r, c)};
-            if (inter) { inter->push_back(s); ++(*cnt_inter)[c]; }
-            if (uni)   { uni->push_back(s);   ++(*cnt_uni)[c]; }
-        }
-    }
-    void only_a(const km::Skmer<store>& r, uint64_t c) {
-        ++n_only_a;
-        if (diff_ab || uni || sym) {
-            const km::Skmer<store> s {manip.get_skmer_of_kmer(r, c)};
-            if (diff_ab) { diff_ab->push_back(s); ++(*cnt_ab)[c]; }
-            if (uni)     { uni->push_back(s);     ++(*cnt_uni)[c]; }
-            if (sym)     { sym->push_back(s);     ++(*cnt_sym)[c]; }
-        }
-    }
-    void only_b(const km::Skmer<store>& r, uint64_t c) {
-        ++n_only_b;
-        if (diff_ba || uni || sym) {
-            const km::Skmer<store> s {manip.get_skmer_of_kmer(r, c)};
-            if (diff_ba) { diff_ba->push_back(s); ++(*cnt_ba)[c]; }
-            if (uni)     { uni->push_back(s);     ++(*cnt_uni)[c]; }
-            if (sym)     { sym->push_back(s);     ++(*cnt_sym)[c]; }
-        }
-    }
-};
+    void both  (const km::Skmer<store>& r, uint64_t c) { ++sizes.inter;  fan_out(r, c, inter, uni); }
+    void only_a(const km::Skmer<store>& r, uint64_t c) { ++sizes.only_a; fan_out(r, c, diff_ab, uni, sym); }
+    void only_b(const km::Skmer<store>& r, uint64_t c) { ++sizes.only_b; fan_out(r, c, diff_ba, uni, sym); }
 
-// One output file of a combined materialization. Value-semantic (pointers into the driver's stable
-// `outs`/`dirs` vectors), so a std::vector of these is trivially resizable/assignable.
-template<typename store>
-struct MultiWriterChannel {
-    std::ofstream* out {nullptr};
-    std::vector<BucketDirEntry>* dir {nullptr};
-    std::string path;
-    uint64_t total_records {0};   // virtual skmers written to this file (what its reader offsets on)
-};
-
-// The combined analogue of OrderedPayloadWriter: emits each bucket's payloads to ALL output files in
-// strictly increasing bucket-id order, under a SINGLE frontier (one mutex / cv / next_emit). A worker
-// submits a *bundle* — one payload per channel for that bucket — and the writer, when the bucket is
-// the next to emit, appends every channel's payload to its own file and patches every channel's
-// directory entry. One shared frontier (rather than one writer per file) means one back-pressure
-// dimension to reason about — exactly the proof the single-output writer already carries — and ~1/N
-// the reorder-buffer RAM. Empty payloads/channels are submitted too, so every bucket advances the
-// frontier and gets a count-0 directory entry in every file.
-template<typename store>
-struct MultiOrderedPayloadWriter {
-    std::vector<MultiWriterChannel<store>>& channels;
-    const size_t cap;
-    std::mutex mtx;
-    std::condition_variable cv;
-    std::map<uint64_t, std::vector<std::vector<km::Skmer<store>>>> ready;   // bucket_id -> per-channel payloads
-    uint64_t next_emit {0};
-    bool aborted {false};
-
-    MultiOrderedPayloadWriter(std::vector<MultiWriterChannel<store>>& ch, size_t capacity)
-        : channels(ch), cap(capacity) {}
-
-    void submit(uint64_t bucket_id, std::vector<std::vector<km::Skmer<store>>>&& bundle) {
-        std::unique_lock<std::mutex> lock(mtx);
-        cv.wait(lock, [&]{ return aborted || ready.size() < cap || bucket_id == next_emit; });
-        if (aborted) return;
-        ready.emplace(bucket_id, std::move(bundle));
-        while (!ready.empty() && ready.begin()->first == next_emit) {
-            std::vector<std::vector<km::Skmer<store>>>& b {ready.begin()->second};
-            for (size_t ci {0}; ci < channels.size(); ++ci) {
-                MultiWriterChannel<store>& ch {channels[ci]};
-                std::vector<km::Skmer<store>>& p {b[ci]};
-                (*ch.dir)[next_emit].count = p.size();
-                ch.total_records += p.size();
-                VirtualSkmerSerializer<store>::append_payload(*ch.out, p);
-                if (ch.out->fail())
-                    throw std::runtime_error("Error writing skmers to file: " + ch.path);
-            }
-            ready.erase(ready.begin());
-            ++next_emit;
-        }
-        cv.notify_all();
-    }
-
-    void abort() {
-        { std::lock_guard<std::mutex> lock(mtx); aborted = true; }
-        cv.notify_all();
+private:
+    void fan_out(const km::Skmer<store>& r, uint64_t c, auto*... targets) {
+        if (!(targets || ...)) return;
+        const km::Skmer<store> s {manip.get_skmer_of_kmer(r, c)};
+        ((targets ? targets->push(s, c) : void()), ...);
     }
 };
 
@@ -920,191 +739,55 @@ template<typename store>
 inline MultiSetOpResult multi_setop(BucketedSkmerListReader<store>& A, BucketedSkmerListReader<store>& B,
                                     const MultiSetOpRequest& req, unsigned nthreads = 8) {
     check_compatible(A, B);
-
-    MultiSetOpResult result;
+    const auto result_of = [](const SetSizes& n) {
+        return MultiSetOpResult{n, n.inter, n.uni(), n.only_a, n.only_b, n.sym_diff()};
+    };
 
     // No materialization requested: a pure combined count. set_sizes is already the optimal
     // single-pass counter; reuse it and touch no files.
-    if (!req.any_output()) {
-        result.sizes = set_sizes<store>(A, B, nthreads);
-        result.inter_kmers    = result.sizes.inter;
-        result.union_kmers    = result.sizes.uni();
-        result.diff_ab_kmers  = result.sizes.only_a;
-        result.diff_ba_kmers  = result.sizes.only_b;
-        result.sym_diff_kmers = result.sizes.sym_diff();
-        return result;
-    }
+    if (!req.any_output()) return result_of(set_sizes<store>(A, B, nthreads));
 
-    const uint64_t k {A.k()}, m {A.m()}, b {A.quotient_bits()}, nb {A.n_buckets()};
     const unsigned nthr {std::max(1u, nthreads)};
 
-    // Stable channel list (fixes bundle-slot ↔ file mapping). Per-relation channel index, -1 if that
-    // relation is not requested; the sink routes by these.
-    enum Rel { R_INTER, R_UNION, R_DIFF_AB, R_DIFF_BA, R_SYM };
-    struct OutSpec { Rel rel; const std::string* path; };
-    std::vector<OutSpec> specs;
-    if (req.inter_out)    specs.push_back({R_INTER,   &*req.inter_out});
-    if (req.union_out)    specs.push_back({R_UNION,   &*req.union_out});
-    if (req.diff_ab_out)  specs.push_back({R_DIFF_AB, &*req.diff_ab_out});
-    if (req.diff_ba_out)  specs.push_back({R_DIFF_BA, &*req.diff_ba_out});
-    if (req.sym_diff_out) specs.push_back({R_SYM,     &*req.sym_diff_out});
-    const size_t nout {specs.size()};
-
-    // Reject two outputs writing to the same path (they would interleave and corrupt each other).
-    for (size_t i {0}; i < nout; ++i)
-        for (size_t j {i + 1}; j < nout; ++j)
-            if (*specs[i].path == *specs[j].path)
-                throw std::runtime_error("set operation: two results target the same output path: " + *specs[i].path);
-
-    int ch_inter {-1}, ch_union {-1}, ch_ab {-1}, ch_ba {-1}, ch_sym {-1};
-    for (size_t ci {0}; ci < nout; ++ci) {
-        switch (specs[ci].rel) {
-            case R_INTER:   ch_inter = static_cast<int>(ci); break;
-            case R_UNION:   ch_union = static_cast<int>(ci); break;
-            case R_DIFF_AB: ch_ab    = static_cast<int>(ci); break;
-            case R_DIFF_BA: ch_ba    = static_cast<int>(ci); break;
-            case R_SYM:     ch_sym   = static_cast<int>(ci); break;
-        }
+    // One output file per requested relation: `slot[r]` is relation r's index in `paths` (hence in the
+    // writer's bundles), or -1 if it is not requested. Relations are in MultiCollectSink's order.
+    const std::array requested {&req.inter_out, &req.union_out, &req.diff_ab_out, &req.diff_ba_out, &req.sym_diff_out};
+    std::array<int, requested.size()> slot;
+    std::vector<std::string> paths;
+    for (size_t r {0}; r < requested.size(); ++r) {
+        slot[r] = -1;
+        if (!*requested[r]) continue;
+        const std::string& path {**requested[r]};
+        // Two outputs writing to the same path would interleave and corrupt each other.
+        if (std::find(paths.begin(), paths.end(), path) != paths.end())
+            throw std::runtime_error("set operation: two results target the same output path: " + path);
+        slot[r] = static_cast<int>(paths.size());
+        paths.push_back(path);
     }
+    OrderedPayloadWriter<store> writer(A, paths, static_cast<size_t>(nthr) * 2 + 1);
 
-    // Open one output stream per requested relation, write its header and pre-fill its directory with
-    // every bucket's φ-minimizer lower bound (counts patched in as buckets drain in order). `outs` and
-    // `dirs` are sized up front and never reallocated, so the pointers held by the channels stay valid.
-    std::vector<std::ofstream> outs(nout);
-    std::vector<std::vector<BucketDirEntry>> dirs(nout, std::vector<BucketDirEntry>(nb));
-    for (size_t ci {0}; ci < nout; ++ci) {
-        outs[ci].open(*specs[ci].path, std::ios::binary | std::ios::trunc);
-        if (outs[ci].fail())
-            throw std::runtime_error("Error opening output file for writing: " + *specs[ci].path);
-        VirtualSkmerSerializer<store>::write_header(outs[ci], k, m, /*count*/ 0, nb, sizeof(store), b);
-        if (outs[ci].fail())
-            throw std::runtime_error("Error writing header to file: " + *specs[ci].path);
-        for (uint64_t i {0}; i < nb; ++i)
-            dirs[ci][i] = BucketDirEntry{ A.bucket_lower(i), 0 };
-    }
+    // Per-worker state, reused across the buckets each worker processes: one buffer (with its own
+    // recompactor, see RelationBuffer) per output file.
+    std::vector<std::deque<RelationBuffer<store>>> kept(nthr);
+    for (std::deque<RelationBuffer<store>>& buffers : kept)
+        for (size_t f {0}; f < paths.size(); ++f) buffers.emplace_back(A.k(), A.m(), A.quotient_bits());
+    std::vector<SetSizes> sizes(nthr);
 
-    std::vector<MultiWriterChannel<store>> channels(nout);
-    for (size_t ci {0}; ci < nout; ++ci)
-        channels[ci] = MultiWriterChannel<store>{ &outs[ci], &dirs[ci], *specs[ci].path, 0 };
-    MultiOrderedPayloadWriter<store> writer(channels, static_cast<size_t>(nthr) * 2 + 1);
+    for_each_bucket_pair<store>(A, B, nthr, [&](uint64_t i, unsigned tid, BucketPairWorker<store>& w) {
+        w.read(i);
+        for (RelationBuffer<store>& buffer : kept[tid]) buffer.clear();
+        const auto target = [&](size_t r) { return slot[r] < 0 ? nullptr : &kept[tid][static_cast<size_t>(slot[r])]; };
+        MultiCollectSink<store> sink{w.manip, target(0), target(1), target(2), target(3), target(4)};
+        w.merge(sink);
+        sizes[tid] = sizes[tid] + sink.sizes;
 
-    // Per-worker state, allocated once and reused across the buckets each worker happens to process.
-    // Re-compaction uses ONE SortedVirtualSkmerList *per output channel* (not one shared across the
-    // up-to-4 outputs): generate_sorted_list_from_enumeration reuses internal scratch, and recompacting
-    // a different relation's enumeration in between perturbs the next result for wide/many-column
-    // records. A dedicated recompactor per relation feeds it exactly the per-relation, bucket-ordered
-    // sequence the single-op path feeds its recompactor, so each output is byte-identical to the
-    // corresponding single-op materialization. The few extra recompactors per worker are lightweight.
-    std::vector<std::unique_ptr<km::SkmerManipulator<store>>> manips;
-    std::vector<std::vector<std::unique_ptr<SortedVirtualSkmerList<store>>>> subs(nthr);
-    std::vector<BucketBuffers<store>> bufA(nthr), bufB(nthr);
-    // One collected buffer per output channel, per worker (reused across buckets).
-    std::vector<std::vector<std::vector<km::Skmer<store>>>> collected(
-        nthr, std::vector<std::vector<km::Skmer<store>>>(nout));
-    // Per-channel per-column kept counts (cc) and their prefix-sum offsets (co), per worker — feed the
-    // idea-#1 column-offset fast-path to each output's recompaction so it skips the per-column rescan.
-    const uint64_t kmm {k - m};
-    std::vector<std::vector<std::vector<uint64_t>>> collected_cnt(nthr, std::vector<std::vector<uint64_t>>(nout));
-    std::vector<std::vector<std::vector<uint64_t>>> collected_off(nthr, std::vector<std::vector<uint64_t>>(nout));
-    std::vector<uint64_t> acc_inter(nthr, 0), acc_a(nthr, 0), acc_b(nthr, 0);  // per-worker counts
-    std::vector<std::ifstream> fhA, fhB;
-    manips.reserve(nthr); fhA.reserve(nthr); fhB.reserve(nthr);
-    for (unsigned t {0}; t < nthr; ++t) {
-        manips.push_back(std::make_unique<km::SkmerManipulator<store>>(k, m, b));
-        if (!req.no_compact) {                              // recompactors only needed when compacting
-            subs[t].reserve(nout);
-            for (size_t ci {0}; ci < nout; ++ci)
-                subs[t].push_back(std::make_unique<SortedVirtualSkmerList<store>>(k, m, b));
-        }
-        fhA.emplace_back(A.path(), std::ios::binary);
-        fhB.emplace_back(B.path(), std::ios::binary);
-        if (fhA[t].fail() || fhB[t].fail())
-            throw std::runtime_error("set operation: cannot open input list for parallel read");
-    }
+        typename OrderedPayloadWriter<store>::Bundle bundle;
+        for (RelationBuffer<store>& buffer : kept[tid]) bundle.push_back(buffer.take_payload(req.no_compact));
+        writer.submit(i, std::move(bundle));
+    }, [&]{ writer.abort(); });
+    writer.finish();
 
-    std::atomic<bool> failed {false};
-    std::exception_ptr eptr;
-    std::mutex err_mtx;
-    parallel_for_dynamic(nb, nthr, [&](uint64_t i, unsigned tid) {
-        if (failed.load(std::memory_order_relaxed)) return;
-        try {
-            read_bucket_into<store>(A, fhA[tid], i, bufA[tid]);
-            read_bucket_into<store>(B, fhB[tid], i, bufB[tid]);
-
-            std::vector<std::vector<km::Skmer<store>>>& col {collected[tid]};
-            std::vector<std::vector<uint64_t>>& cc {collected_cnt[tid]};
-            for (size_t ci {0}; ci < nout; ++ci) { col[ci].clear(); cc[ci].assign(kmm + 1, 0); }
-            MultiCollectSink<store> sink{
-                *manips[tid],
-                ch_inter >= 0 ? &col[ch_inter] : nullptr,
-                ch_union >= 0 ? &col[ch_union] : nullptr,
-                ch_ab    >= 0 ? &col[ch_ab]    : nullptr,
-                ch_ba    >= 0 ? &col[ch_ba]    : nullptr,
-                ch_sym   >= 0 ? &col[ch_sym]   : nullptr,
-                ch_inter >= 0 ? &cc[ch_inter] : nullptr,
-                ch_union >= 0 ? &cc[ch_union] : nullptr,
-                ch_ab    >= 0 ? &cc[ch_ab]    : nullptr,
-                ch_ba    >= 0 ? &cc[ch_ba]    : nullptr,
-                ch_sym   >= 0 ? &cc[ch_sym]   : nullptr};
-            merge_columns<store>(*manips[tid], bufA[tid].span(), bufA[tid].pairs.size(),
-                                 bufB[tid].span(), bufB[tid].pairs.size(), sink);
-            acc_inter[tid] += sink.n_inter;
-            acc_a[tid]     += sink.n_only_a;
-            acc_b[tid]     += sink.n_only_b;
-
-            // Build this bucket's bundle: one payload per channel. The writer must own each payload
-            // (it may buffer it out of order), so move it out — the collected buffers and the
-            // re-compaction worker's list are both refilled on the next bucket.
-            std::vector<std::vector<km::Skmer<store>>> bundle(nout);
-            for (size_t ci {0}; ci < nout; ++ci) {
-                std::vector<km::Skmer<store>>& cv {col[ci]};
-                if (cv.empty()) continue;                     // empty payload still advances the frontier
-                if (req.no_compact) {
-                    std::sort(cv.begin(), cv.end());
-                    bundle[ci] = std::move(cv);               // cv re-cleared at the top of the next bucket
-                } else {
-                    // Prefix-sum this channel's per-column counts into block offsets (idea #1).
-                    std::vector<uint64_t>& bo {collected_off[tid][ci]};
-                    bo.resize(kmm + 2);
-                    bo[0] = 0;
-                    for (uint64_t c {0}; c <= kmm; ++c) bo[c + 1] = bo[c] + cc[ci][c];
-                    subs[tid][ci]->generate_sorted_list_from_enumeration(cv, /*greedy_chain*/ true, &bo);
-                    bundle[ci] = subs[tid][ci]->take_list();  // dedicated per-output recompactor (see above)
-                }
-            }
-            writer.submit(i, std::move(bundle));
-        } catch (...) {
-            {
-                std::lock_guard<std::mutex> lk(err_mtx);
-                if (!eptr) eptr = std::current_exception();
-            }
-            failed.store(true, std::memory_order_relaxed);
-            writer.abort();
-        }
-    });
-    if (eptr) std::rethrow_exception(eptr);
-
-    for (size_t ci {0}; ci < nout; ++ci) {
-        VirtualSkmerSerializer<store>::patch_directory(outs[ci], dirs[ci]);
-        VirtualSkmerSerializer<store>::patch_count(outs[ci], channels[ci].total_records);
-        if (outs[ci].fail())
-            throw std::runtime_error("Error patching header/directory in file: " + *specs[ci].path);
-        outs[ci].close();
-    }
-
-    SetSizes total;
-    for (unsigned t {0}; t < nthr; ++t) {
-        total.inter  += acc_inter[t];
-        total.only_a += acc_a[t];
-        total.only_b += acc_b[t];
-    }
-    result.sizes = total;
-    result.inter_kmers    = total.inter;
-    result.union_kmers    = total.uni();
-    result.diff_ab_kmers  = total.only_a;
-    result.diff_ba_kmers  = total.only_b;
-    result.sym_diff_kmers = total.sym_diff();
-    return result;
+    return result_of(std::accumulate(sizes.begin(), sizes.end(), SetSizes{}));
 }
 
 } // namespace sortedlist

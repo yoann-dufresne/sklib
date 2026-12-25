@@ -137,8 +137,6 @@ int run_setop(const SetOpOptions& opts) {
     }
     const uint64_t store_w = ha.store_width_bytes;
 
-    const bool is_size = opts.op.size() > 5 &&
-        opts.op.compare(opts.op.size() - 5, 5, "_size") == 0;
     // Combined (single-pass) mode is selected by any of the per-relation outputs or --sizes.
     const bool combined = opts.inter_out || opts.union_out ||
                           opts.diff_ab_out || opts.diff_ba_out || opts.xor_out || opts.sizes;
