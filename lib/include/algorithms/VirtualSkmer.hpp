@@ -1078,32 +1078,12 @@ class SortedVirtualSkmerList {
     size_t col_idx = 0;
     size_t overlap_idx = 0;
 
-    const auto column_skmer = [&] {
-        assert(column[col_idx] < skmer_enumeration.size());
-        return m_manip.get_skmer_of_kmer(skmer_enumeration[column[col_idx]], column_pos);
-    };
-    const auto emit_column = [&](const Skmer<kuint>& skmer) {
-        merged.emplace_back(skmer.m_pair, skmer.m_pref_size, skmer.m_suff_size, column[col_idx]);
-        col_idx++;
-    };
-    // Every list element passed through is NOT extended at column_pos, so it is closed. Leaving it
-    // expandable is a bug: one raw super-k-mer contributes k-mers to several columns under the SAME
-    // enumeration id, so a later column's overlap whose left id is that id would match this stale
-    // record (is_left compares last_id only) before the record that really ends at the left column,
-    // extend it past a gap and leave it at a list position that is no longer sorted for its new
-    // columns. The k-mer set stays exact, but the per-column sorted invariant breaks, so set-op merges
-    // miss shared k-mers (seen on ocean k=63 --buckets 262144).
-    const auto emit_closed_list = [&] {
-        list[list_idx].expandable = false;
-        merged.push_back(std::move(list[list_idx]));
-        list_idx++;
-    };
+    // Main merge loop
+    while (list_idx < list.size() && col_idx < column.size() &&
+           overlap_idx < valid_overlaps.size()) {
 
-    while (list_idx < list.size() && col_idx < column.size()) {
-        // Once the overlaps are exhausted, both flags stay false: plain merge (CASE D).
-        const bool pending = overlap_idx < valid_overlaps.size();
-        const bool is_left = pending && list[list_idx].expandable && list[list_idx].last_id == left_column[valid_overlaps[overlap_idx].first];
-        const bool is_right = pending && column[col_idx] == column[valid_overlaps[overlap_idx].second];
+        bool is_left = list[list_idx].expandable and (list[list_idx].last_id == left_column[valid_overlaps[overlap_idx].first] );
+        bool is_right = (column[col_idx] == column[valid_overlaps[overlap_idx].second] );
 
         if (is_left && is_right) {
             // CASE A: Both elements are in overlap - merge
@@ -1117,23 +1097,93 @@ class SortedVirtualSkmerList {
         else if (is_left) {
             // CASE B: Only list element in overlap - emit column element,
             // keep list element pending against the same overlap entry.
-            emit_column(column_skmer());
+            assert(column[col_idx] < skmer_enumeration.size());
+            auto skmer = m_manip.get_skmer_of_kmer(skmer_enumeration[column[col_idx]], column_pos);
+            merged.emplace_back(
+                skmer.m_pair,
+                skmer.m_pref_size,
+                skmer.m_suff_size,
+                column[col_idx]
+            );
+            col_idx++;
         }
         else if (is_right) {
             // CASE C: Only column element in overlap - advance list
-            emit_closed_list();
+            // Close the skmer
+            list[list_idx].expandable = false;
+            merged.push_back(std::move(list[list_idx]));
+            list_idx++;
         }
         else {
             // CASE D: Neither in overlap - compare and emit smaller
-            const Skmer<kuint> col_skmer = column_skmer();
-            if (list[list_idx].skmer <= col_skmer) emit_closed_list();
-            else                                   emit_column(col_skmer);
+            assert(column[col_idx] < skmer_enumeration.size());
+            auto col_skmer = m_manip.get_skmer_of_kmer(
+                skmer_enumeration[column[col_idx]], column_pos);
+
+            if (list[list_idx].skmer <= col_skmer) {
+                // Close the skmer
+                list[list_idx].expandable = false;
+                merged.push_back(std::move(list[list_idx]));
+                list_idx++;
+            } else {
+                merged.emplace_back(
+                    col_skmer.m_pair,
+                    col_skmer.m_pref_size,
+                    col_skmer.m_suff_size,
+                    column[col_idx]
+                );
+                col_idx++;
+            }
         }
     }
 
-    // Append whichever side remains
-    while (col_idx < column.size()) emit_column(column_skmer());
-    while (list_idx < list.size()) emit_closed_list();
+    // Every list element passed through below is NOT extended at column_pos, so it is closed, as in
+    // CASE C / CASE D above. Leaving it expandable is a bug: one raw super-k-mer contributes k-mers to
+    // several columns under the SAME enumeration id, so a later column's overlap whose left id is
+    // that id would match this stale record (is_left compares last_id only) before the record that
+    // really ends at the left column, extend it past a gap and leave it at a list position that is no
+    // longer sorted for its new columns. The k-mer set stays exact, but the per-column sorted
+    // invariant breaks, so set-op merges miss shared k-mers (seen on ocean k=63 --buckets 262144).
+    // Handle remaining elements when overlaps are exhausted but both lists have elements
+    while (list_idx < list.size() && col_idx < column.size()) {
+        assert(column[col_idx] < skmer_enumeration.size());
+        auto col_skmer = m_manip.get_skmer_of_kmer(
+            skmer_enumeration[column[col_idx]], column_pos);
+
+        if (list[list_idx].skmer <= col_skmer) {
+            list[list_idx].expandable = false;
+            merged.push_back(std::move(list[list_idx]));
+            list_idx++;
+        } else {
+            merged.emplace_back(
+                col_skmer.m_pair,
+                col_skmer.m_pref_size,
+                col_skmer.m_suff_size,
+                column[col_idx]
+            );
+            col_idx++;
+        }
+    }
+
+    // Append any remaining column elements
+    while (col_idx < column.size()) {
+        assert(column[col_idx] < skmer_enumeration.size());
+        auto skmer = m_manip.get_skmer_of_kmer(skmer_enumeration[column[col_idx]], column_pos);
+        merged.emplace_back(
+            skmer.m_pair,
+            skmer.m_pref_size,
+            skmer.m_suff_size,
+            column[col_idx]
+        );
+        col_idx++;
+    }
+
+    // Append any remaining list elements (not extended at column_pos either: close them)
+    while (list_idx < list.size()) {
+        list[list_idx].expandable = false;
+        merged.push_back(std::move(list[list_idx]));
+        list_idx++;
+    }
 
     // Hand the merged result back to the caller and keep the now-stale `list`
     // storage as the scratch buffer for the next column.
