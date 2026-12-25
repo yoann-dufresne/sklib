@@ -67,6 +67,7 @@ public:
     {
 
     private:
+        using kpair = typename Skmer<kuint>::pair;
         std::string empty_str{};
         // Sequence file related attributes
         SeqSkmerator& m_rator;   // injected-class-name: SeqSkmerator<kuint, TrackPos>
@@ -95,19 +96,17 @@ public:
         // m_buffer_size <= capacity, so no two live indices alias.
         uint64_t m_buffer_capacity;
         uint64_t m_buffer_mask;
+        // Super-k-mers on the strand of the sequence: prefix = left flank, suffix = right flank. Their
+        // canonical strand only matters once yielded, or compared (update_on_equal_mini).
         std::vector<Skmer<kuint> > m_skmer_buffer_array;
-        // Per-position strand flag (forward_c/reverse_c). Stored as uint8_t, NOT std::vector<bool>:
-        // the bit-packed vector<bool> routes every access through _Bit_iterator word-index+mask
-        // arithmetic, which the producer profile showed at ~13% of its time (and it does not inline
-        // away). A byte buffer makes each read/write a plain load/store; the stored 0/1 values are
-        // identical, so the yielded super-k-mer stream is byte-for-byte unchanged. Matches the
-        // convention already used in SkmerManipulator::canonical_pieces ("not vector<bool>").
-        std::vector<uint8_t> m_skmer_orientation;
         // Cached phi-rank of each buffered candidate's minimizer, computed once per base in operator++.
         // recompute_minimizer reuses it instead of recomputing phi over the whole window: a slot's
         // minimizer bits do not change once the candidate is built (only its prefix/suffix sizes do),
         // so the cache stays valid. Output-identical -- same ranks, fewer phi evaluations.
+        // Twice the slots of the super-k-mer ring: when a super-k-mer is yielded, one ring turn after
+        // its creation, the ranks of ALL the m-mers it spans are still there (minimizer_repeats).
         std::vector<kuint> m_skmer_minimizer_rank;
+        uint64_t m_rank_mask;
         uint64_t m_ptr_current;
         uint64_t m_ptr_min;
         uint64_t m_ptr_last_round;
@@ -119,11 +118,8 @@ public:
         std::vector<Skmer<kuint> > m_split_pending;
         uint64_t m_split_idx {0};
 
-        // Position tracking (only when TrackPos). m_slot_creation[slot] = the absolute sequence index
-        // m_ptr_current had when that ring-buffer slot was last written; m_yield_pos = the creation
-        // index of the currently-yielded super-k-mer (carried unchanged across its drained split
-        // pieces). Unused/empty when TrackPos is false.
-        std::vector<int64_t> m_slot_creation;
+        // Creation index (m_ptr_current's value) of the currently-yielded super-k-mer, carried unchanged
+        // across its drained split pieces. Maintained only when TrackPos.
         int64_t m_yield_pos {-1};
 
     public:
@@ -147,14 +143,12 @@ public:
             , m_buffer_capacity(std::bit_ceil(m_buffer_size))
             , m_buffer_mask(m_buffer_capacity - 1)
             , m_skmer_buffer_array(std::vector<Skmer<kuint> >(m_buffer_capacity))
-            , m_skmer_orientation(std::vector<uint8_t>(m_buffer_capacity))
-            , m_skmer_minimizer_rank(std::vector<kuint>(m_buffer_capacity))
+            , m_skmer_minimizer_rank(std::vector<kuint>(2 * m_buffer_capacity))
+            , m_rank_mask(2 * m_buffer_capacity - 1)
             , m_ptr_current(skmerator.m_manip.k - skmerator.m_manip.m)
             , m_ptr_min(0) // minimizer_position
             , m_ptr_last_round(0)
         {
-            if constexpr (TrackPos)
-                m_slot_creation.assign(m_buffer_capacity, int64_t{0});
             if (m_remaining_nucleotides < static_cast<int64_t>(m_manip.k))
             {
                 m_consumed = true;
@@ -185,8 +179,8 @@ public:
             m_buffer_capacity = other.m_buffer_capacity;
             m_buffer_mask = other.m_buffer_mask;
             m_skmer_buffer_array = std::vector(other.m_skmer_buffer_array);
-            m_skmer_orientation = std::vector<uint8_t>(other.m_skmer_orientation);
             m_skmer_minimizer_rank = std::vector<kuint>(other.m_skmer_minimizer_rank);
+            m_rank_mask = other.m_rank_mask;
 
             m_ptr_current = other.m_ptr_current;
             m_ptr_min = other.m_ptr_min;
@@ -217,7 +211,7 @@ public:
             {
                 // Nucl encoding. TODO: Move encoding to dedicated classes
                 const kuint nucl {static_cast<kuint>((m_seq[idx] >> 1) & 0b11U)};
-                m_manip.add_nucleotide(nucl);
+                m_manip.roll_forward(nucl);
             }
 
             m_current_minimizer = ~static_cast<kuint>(0);
@@ -250,14 +244,11 @@ public:
             m_ptr_last_round = 0;
             m_split_pending.clear();
             m_split_idx = 0;
-            if constexpr (TrackPos) {
+            if constexpr (TrackPos)
                 m_yield_pos = -1;
-                std::fill(m_slot_creation.begin(), m_slot_creation.end(), int64_t{0});
-            }
             // Buffers keep their capacity (size 2k-m, constant for a given manipulator); clearing
             // them reproduces a fresh value-initialized construction exactly.
             std::fill(m_skmer_buffer_array.begin(), m_skmer_buffer_array.end(), Skmer<kuint>{});
-            std::fill(m_skmer_orientation.begin(), m_skmer_orientation.end(), uint8_t{0});
             std::fill(m_skmer_minimizer_rank.begin(), m_skmer_minimizer_rank.end(), kuint{0});
 
             if (m_remaining_nucleotides < static_cast<int64_t>(m_manip.k))
@@ -292,15 +283,30 @@ public:
         // and regroups consecutive same-frame k-mers into compact super-k-mers. Construction and
         // query both reach this, so they stay consistent at any m (this is the v0.4.2 fix that
         // retired the old m>=7 CLI guard).
-        void finalize_and_yield()
+        //
+        // `ptr` is the position of the super-k-mer, in m_ptr_current's numbering.
+        void finalize_and_yield(const uint64_t ptr)
         {
             m_split_pending.clear();
             m_split_idx = 0;
+            if constexpr (TrackPos)
+                m_yield_pos = static_cast<int64_t>(ptr);
 
+            // Raw canonical orientation (RC works on raw layout). A minimizer unchanged by the reverse
+            // complement is a palindrome, any other repeats iff its rank does.
             Skmer<kuint>& sk {m_rator.m_yielded_skmer};
-            m_manip.canonicalize(sk); // raw canonical orientation (RC works on raw layout)
+            const kpair raw {sk.m_pair};
+            m_manip.mask_absent_nucleotides(sk);
+            const Skmer<kuint> rc {m_manip.reverse_complement(sk)};
+            const bool one_word {2 * m_manip.m <= sizeof(kuint) * 8};  // else truncated ranks may collide
+            bool ambiguous {one_word && (m_manip.minimizer(rc) == m_manip.minimizer(sk)
+                                         || minimizer_repeats(ptr, sk.m_pref_size, sk.m_suff_size))};
+            if (rc.m_pair < sk.m_pair || (rc.m_pair == sk.m_pair && strand_of(raw, ptr) == reverse_c))
+                sk = rc;
+            if (!one_word) [[unlikely]]
+                ambiguous = m_manip.minimizer_is_ambiguous(sk);
 
-            if (!m_manip.minimizer_is_ambiguous(sk))
+            if (!ambiguous)
             {
                 m_manip.permute_minimizer_slot(sk);
                 return;
@@ -315,6 +321,25 @@ public:
             }
             m_rator.m_yielded_skmer = m_split_pending[0];
             m_split_idx = 1;
+        }
+
+        // Whether the minimizer at position `ptr` occurs again, on either strand, among the `left` m-mers
+        // before it and the `right` ones after it. The rank is a bijection of the canonical m-mer, so
+        // comparing the cached ranks replaces decoding the super-k-mer and rolling over its m-mers.
+        bool minimizer_repeats(const uint64_t ptr, const uint64_t left, const uint64_t right) const
+        {
+            const kuint* ranks {m_skmer_minimizer_rank.data()};
+            const kuint rank {ranks[ptr & m_rank_mask]};
+            uint64_t count {0};                                    // counts `ptr` itself as well
+            for (uint64_t start {ptr - left}, stop {ptr + right + 1}; start != stop; )
+            {
+                // Contiguous part up to the end of the ring
+                const uint64_t slot {start & m_rank_mask};
+                const uint64_t len {std::min(stop - start, m_rank_mask + 1 - slot)};
+                for (uint64_t i {0}; i < len; i++) count += (ranks[slot + i] == rank);
+                start += len;
+            }
+            return count >= 2;
         }
 
         Iterator& operator++()
@@ -353,15 +378,12 @@ public:
 
                     // Get yielding candidate
                     Skmer<kuint>& skmer {m_skmer_buffer_array[m_ptr_last_round & m_buffer_mask]};
-                    if constexpr (TrackPos)
-                        m_yield_pos = m_slot_creation[m_ptr_last_round & m_buffer_mask];
 
                     // Yield if needed
                     if (skmer.m_pref_size + skmer.m_suff_size >= k - m)
                     {
                         m_rator.m_yielded_skmer = skmer;
-                        m_manip.mask_absent_nucleotides(m_rator.m_yielded_skmer);
-                        finalize_and_yield();
+                        finalize_and_yield(m_ptr_last_round - m_buffer_capacity); // filled one ring turn ago
 
                         // Avoid jumping around the final condition of the do-while
                         if ((m_ptr_last_round & m_buffer_mask) == (m_ptr_current & m_buffer_mask))
@@ -382,10 +404,12 @@ public:
             // km::SkmerPrettyPrinter<kuint> pp {k, m};
             while (m_remaining_nucleotides + k - m > 0)
             {
-                // -- Save the skmer to eventually yield
-                m_rator.m_yielded_skmer = m_skmer_buffer_array[(m_ptr_current + 1) & m_buffer_mask];
-                if constexpr (TrackPos)
-                    m_yield_pos = m_slot_creation[(m_ptr_current + 1) & m_buffer_mask];
+                // -- Save the skmer to yield, if any, before its slot is overwritten
+                const uint64_t oldest_slot {(m_ptr_current + 1) & m_buffer_mask};
+                const Skmer<kuint>& oldest {m_skmer_buffer_array[oldest_slot]};
+                const bool yield_oldest {static_cast<uint64_t>(oldest.m_pref_size) + oldest.m_suff_size >= k - m};
+                if (yield_oldest)
+                    m_rator.m_yielded_skmer = oldest;
                 // pp << m_rator.m_yielded_skmer;
                 // cout << pp << " " << ((m_ptr_current + 1) & m_buffer_mask);
                 // cout << " remaining " << m_remaining_nucleotides << endl;
@@ -398,12 +422,11 @@ public:
 
                 // Get the next candidate skmer
                 Skmer<kuint>& candidate {compute_new_candidate_skmer()};
-                auto const candidate_orient {m_skmer_orientation[m_ptr_current & m_buffer_mask]};
 
                 // Get the minimizer order key (φ-rank, not the raw value), and cache it so an
                 // out-of-context recompute can reuse it instead of re-running phi over the window.
-                const kuint candidate_minimizer {m_manip.minimizer_rank(candidate)};
-                m_skmer_minimizer_rank[m_ptr_current & m_buffer_mask] = candidate_minimizer;
+                const kuint candidate_minimizer {canonical_rank(candidate.m_pair, m_ptr_current)};
+                m_skmer_minimizer_rank[m_ptr_current & m_rank_mask] = candidate_minimizer;
 
                 // -- A new minimizer has been discovered (the sequence's first candidate always is)
                 if (!m_has_minimizer || candidate_minimizer < m_current_minimizer) {
@@ -419,15 +442,13 @@ public:
                 // The candidate is not a minimizer regarding the ongoing one.
                 else
                 {
-                    auto const dist_to_min {m_ptr_current - m_ptr_min};
-                    update_skmer_left_size(candidate, candidate_orient, dist_to_min-1);
+                    candidate.m_pref_size = static_cast<uint16_t>(m_ptr_current - m_ptr_min - 1);
                 }
 
                 // -- Yield if needed
-                if (m_rator.m_yielded_skmer.m_pref_size + m_rator.m_yielded_skmer.m_suff_size >= k - m)
+                if (yield_oldest)
                 {
-                    m_manip.mask_absent_nucleotides(m_rator.m_yielded_skmer);
-                    finalize_and_yield();
+                    finalize_and_yield(m_ptr_current - m_buffer_capacity);
                     if ((m_remaining_nucleotides + k - m) == 0) {
                         yield_needed = true;
                         break;
@@ -475,11 +496,9 @@ public:
             m_remaining_nucleotides -= 1;
             m_ptr_current += 1;
             const kuint nucl {static_cast<kuint>((m_seq[m_ptr_current] >> 1) & 0b11U)};
-            m_rator.m_yielded_skmer = m_manip.add_nucleotide(nucl);
+            m_rator.m_yielded_skmer = m_manip.roll_forward(nucl);
             m_rator.m_yielded_skmer.m_pref_size = m_rator.m_yielded_skmer.m_suff_size = 0;
-            if constexpr (TrackPos)
-                m_yield_pos = static_cast<int64_t>(m_ptr_current);
-            finalize_and_yield();
+            finalize_and_yield(m_ptr_current);
             return *this;
         }
 
@@ -489,9 +508,7 @@ public:
             const uint64_t m {m_manip.m};
 
             // Set the suffix size of the ooc skmer
-            Skmer<kuint>& ooc_skmer {m_skmer_buffer_array[m_ptr_min & m_buffer_mask]};
-            auto const ooc_orientation {m_skmer_orientation[m_ptr_min & m_buffer_mask]};
-            update_skmer_right_size(ooc_skmer, ooc_orientation, k - m);
+            m_skmer_buffer_array[m_ptr_min & m_buffer_mask].m_suff_size = static_cast<uint16_t>(k - m);
 
             this->recompute_minimizer(m_ptr_min + 1, m_ptr_current);
         }
@@ -506,11 +523,8 @@ public:
             {
                 auto const pred_buff_idx {(m_ptr_current - (k - m) + idx) & m_buffer_mask};
                 Skmer<kuint>& predecessor {m_skmer_buffer_array[pred_buff_idx]};
-                auto const pred_orient {m_skmer_orientation[pred_buff_idx]};
                 // Mask the nucleotides from the predecessor that are part of this skmer.
-                auto const right_size {get_skmer_right_size(predecessor, pred_orient)};
-                update_skmer_right_size(predecessor, pred_orient, std::min(right_size
-                                                  , static_cast<uint16_t>(k - m - idx - 1)));
+                predecessor.m_suff_size = std::min(predecessor.m_suff_size, static_cast<uint16_t>(k - m - idx - 1));
             }
 
             // 4 - save the new current minimal skmer and minimizer
@@ -529,42 +543,47 @@ public:
             m_remaining_nucleotides -= 1;
             m_ptr_current += 1;
 
-            const kuint nucl {
-                    m_remaining_nucleotides >= 0 ?(static_cast<kuint>((m_seq[m_ptr_current] >> 1) & 0b11U)) : static_cast<kuint>(0b11U)};
+            // Past the end of the sequence, slide on empty (0b11) nucleotides
+            const bool in_sequence {m_remaining_nucleotides >= 0};
+            const kuint nucl {in_sequence ? static_cast<kuint>((m_seq[m_ptr_current] >> 1) & 0b11U)
+                                          : static_cast<kuint>(0b11U)};
+            Skmer<kuint>& skmer {m_skmer_buffer_array[m_ptr_current & m_buffer_mask]};
+            skmer.m_pair = m_manip.roll_forward(nucl);
 
-            m_skmer_buffer_array[ m_ptr_current & m_buffer_mask ] = (m_remaining_nucleotides >= 0) ? m_manip.add_nucleotide(nucl) : m_manip.add_empty_nucleotide();
-            m_skmer_orientation[ m_ptr_current & m_buffer_mask ] = m_manip.is_forward();
-            if constexpr (TrackPos)
-                m_slot_creation[ m_ptr_current & m_buffer_mask ] = static_cast<int64_t>(m_ptr_current);
-
-            Skmer<kuint> & skmer = m_skmer_buffer_array[ m_ptr_current & m_buffer_mask ];
-            orientation_t const orient = m_skmer_orientation[ m_ptr_current & m_buffer_mask ];
-
-            // Sequence extremity limitation. In the steady state (past the first 2k-m bases and before
-            // the final k-m) both limits are k-m, which sets pref=suff=k-m whatever the orientation --
-            // so take that path directly and skip the two orientation-dependent (data-unpredictable)
-            // branches inside update_skmer_left/right_size. Only the rare per-sequence ends fall back to
-            // the orientation-aware partial sizes (kept identical to the original).
-            const bool left_full  {m_seq.length() - m_remaining_nucleotides >= 2 * k - m};
-            const bool right_full {m_remaining_nucleotides >= 0};
-            if (left_full && right_full)
-            {
-                skmer.m_pref_size = skmer.m_suff_size = static_cast<uint16_t>(k - m);
-            }
-            else
-            {
-                if (left_full)
-                    update_skmer_left_size(skmer, orient, k-m);
-                else
-                    update_skmer_left_size(skmer, orient, m_seq.length() - m_remaining_nucleotides - k);
-
-                if (right_full)
-                    update_skmer_right_size(skmer, orient, k-m);
-                else
-                    update_skmer_right_size(skmer, orient, k-m+m_remaining_nucleotides);
-            }
+            // The flanks stop at the sequence extremities
+            skmer.m_pref_size = static_cast<uint16_t>(k - m - left_missing(m_ptr_current));
+            skmer.m_suff_size = static_cast<uint16_t>(in_sequence ? k - m : k - m + m_remaining_nucleotides);
 
             return skmer;
+        }
+
+        // Nucleotides of the 2k-m window ending at `ptr` that fall before the start of the sequence, and
+        // after its end.
+        uint64_t left_missing(const uint64_t ptr) const
+        { return ptr + 1 >= m_buffer_size ? 0 : m_buffer_size - ptr - 1; }
+        uint64_t right_missing(const uint64_t ptr) const
+        { return ptr < m_seq.length() ? 0 : ptr + 1 - m_seq.length(); }
+
+        // Strand of the canonical (smaller) encoding of the window ending at `ptr`. The minimizer, on
+        // top, decides unless it is a palindrome (or does not fit a word).
+        orientation_t strand_of(const kpair& forward, const uint64_t ptr) const
+        {
+            return m_manip.reverse_strand(forward, left_missing(ptr), right_missing(ptr)) < forward ? reverse_c : forward_c;
+        }
+
+        kpair on_strand(const kpair& forward, const uint64_t ptr, const orientation_t strand) const
+        {
+            return strand == forward_c ? forward
+                                       : m_manip.reverse_strand(forward, left_missing(ptr), right_missing(ptr));
+        }
+
+        // φ-rank of the canonical minimizer of that window
+        kuint canonical_rank(const kpair& forward, const uint64_t ptr) const
+        {
+            const kuint mini {m_manip.minimizer(forward)};
+            if (2 * m_manip.m <= sizeof(kuint) * 8) [[likely]]
+                return m_manip.phi(std::min(mini, m_manip.reverse_minimizer(mini)));
+            return m_manip.phi(m_manip.minimizer(on_strand(forward, ptr, strand_of(forward, ptr))));
         }
 
         void update_on_equal_mini(uint64_t ptr_equivalent)
@@ -574,14 +593,17 @@ public:
 
             const uint64_t pos_diff {ptr_equivalent - m_ptr_min};
             Skmer<kuint>& current_skmer {m_skmer_buffer_array[ptr_equivalent & m_buffer_mask]};
-            auto const curr_orient {m_skmer_orientation[ptr_equivalent & m_buffer_mask]};
             Skmer<kuint>& prev_skmer {m_skmer_buffer_array[m_ptr_min & m_buffer_mask]};
-            auto const prev_orient {m_skmer_orientation[m_ptr_min & m_buffer_mask]};
 
+            // The k-mers are compared on the canonical strand of each super-k-mer
+            auto const curr_orient {strand_of(current_skmer.m_pair, ptr_equivalent)};
+            auto const prev_orient {strand_of(prev_skmer.m_pair, m_ptr_min)};
+            const Skmer<kuint> current_canon {on_strand(current_skmer.m_pair, ptr_equivalent, curr_orient)};
+            const Skmer<kuint> prev_canon {on_strand(prev_skmer.m_pair, m_ptr_min, prev_orient)};
 
             // Define the kmers to compare
-            uint64_t const start {std::max(pos_diff, k-m-get_skmer_left_size(prev_skmer, prev_orient))};
-            uint64_t const stop {get_skmer_right_size(prev_skmer, prev_orient)};
+            uint64_t const start {std::max(pos_diff, k-m-prev_skmer.m_pref_size)};
+            uint64_t const stop {prev_skmer.m_suff_size};
             // Init outside of the first kmer (true if all the kmers are from the first skmer)
             uint64_t first_index_in_new_skmer {stop+1};
 
@@ -595,7 +617,7 @@ public:
                                                  };
 
                 // Get out of the loop after the changing point is reached
-                if (m_manip.kmer_lt_kmer(current_skmer, curr_skmer_km_pos, prev_skmer, prev_skmer_km_pos))
+                if (m_manip.kmer_lt_kmer(current_canon, curr_skmer_km_pos, prev_canon, prev_skmer_km_pos))
                 {
                     first_index_in_new_skmer = i;
                     break;
@@ -610,8 +632,8 @@ public:
             }
 
             // Close the previous skmer
-            update_skmer_right_size(prev_skmer, prev_orient, first_index_in_new_skmer - 1);
-            update_skmer_left_size(current_skmer, curr_orient, k-m+pos_diff-first_index_in_new_skmer);
+            prev_skmer.m_suff_size = static_cast<uint16_t>(first_index_in_new_skmer - 1);
+            current_skmer.m_pref_size = static_cast<uint16_t>(k-m+pos_diff-first_index_in_new_skmer);
 
             m_ptr_min = ptr_equivalent;
         }
@@ -624,7 +646,7 @@ public:
         void recompute_minimizer(uint64_t buff_start, uint64_t buff_stop)
         {
             // 0 - Select first candidate (reuse its cached φ-rank)
-            m_current_minimizer = m_skmer_minimizer_rank[buff_start & m_buffer_mask];
+            m_current_minimizer = m_skmer_minimizer_rank[buff_start & m_rank_mask];
             m_ptr_min = buff_start;
             uint64_t first_equal_mini {m_ptr_min};
             uint64_t last_equal_mini {m_ptr_min};
@@ -632,7 +654,7 @@ public:
             // 1 - Compute the minimizer in the window
             for (uint64_t idx{buff_start+1} ; idx<=buff_stop ; idx++)
             {
-                kuint candidate_minimizer = m_skmer_minimizer_rank[idx & m_buffer_mask];
+                kuint candidate_minimizer = m_skmer_minimizer_rank[idx & m_rank_mask];
 
                 if (candidate_minimizer < m_current_minimizer)
                 {
@@ -657,7 +679,7 @@ public:
                 }
                 else if (idx <= last_equal_mini)
                 {
-                    kuint candidate_minimizer = m_skmer_minimizer_rank[idx & m_buffer_mask];
+                    kuint candidate_minimizer = m_skmer_minimizer_rank[idx & m_rank_mask];
 
                     if (candidate_minimizer == m_current_minimizer)
                     {
@@ -665,8 +687,7 @@ public:
                         {
                             // First occurrence: it owns every k-mer on its left whose window no longer
                             // contains the out-of-context minimizer, i.e. a left flank of idx - buff_start.
-                            auto const orient {m_skmer_orientation[idx & m_buffer_mask]};
-                            update_skmer_left_size(candidate, orient, idx - buff_start);
+                            candidate.m_pref_size = static_cast<uint16_t>(idx - buff_start);
                             m_ptr_min = idx;
                         }
                         else
@@ -684,8 +705,7 @@ public:
                 // We now only have to update the left part of remaining skmers
                 else
                 {
-                    auto const orient {m_skmer_orientation[idx & m_buffer_mask]};
-                    update_skmer_left_size(candidate, orient, idx - last_equal_mini - 1);
+                    candidate.m_pref_size = static_cast<uint16_t>(idx - last_equal_mini - 1);
                 }
             }
         }
@@ -711,41 +731,8 @@ public:
             for (uint64_t i{0} ; i<m_buffer_capacity ; i++)
             {
                 pp << m_skmer_buffer_array[i];
-                std::cout << i << ":\t" << m_skmer_buffer_array[i] << " orientation:" << m_skmer_orientation[i] << "\t" << pp << std::endl;
+                std::cout << i << ":\t" << m_skmer_buffer_array[i] << "\t" << pp << std::endl;
             }
-        }
-
-        void update_skmer_right_size(Skmer<kuint>& skmer, orientation_t orientation, uint64_t size)
-        {
-            // Branchless: forward -> right flank is the suffix, reverse -> the prefix. The orientation
-            // is data-dependent (per-base in operator++'s common branch), so select without branching.
-            const uint16_t s {static_cast<uint16_t>(size)};
-            skmer.m_suff_size = orientation ? s : skmer.m_suff_size;
-            skmer.m_pref_size = orientation ? skmer.m_pref_size : s;
-        }
-
-        void update_skmer_left_size(Skmer<kuint>& skmer, orientation_t orientation, uint64_t size)
-        {
-            // Branchless (see update_skmer_right_size): forward -> left flank is the prefix.
-            const uint16_t s {static_cast<uint16_t>(size)};
-            skmer.m_pref_size = orientation ? s : skmer.m_pref_size;
-            skmer.m_suff_size = orientation ? skmer.m_suff_size : s;
-        }
-
-        uint16_t get_skmer_left_size(Skmer<kuint> const & skmer, orientation_t orientation) const
-        {
-            if (orientation == forward_c)
-                return skmer.m_pref_size;
-            else
-                return skmer.m_suff_size;
-        }
-
-        uint16_t get_skmer_right_size(Skmer<kuint> const & skmer, orientation_t orientation) const
-        {
-            if (orientation == forward_c)
-                return skmer.m_suff_size;
-            else
-                return skmer.m_pref_size;
         }
 
     };

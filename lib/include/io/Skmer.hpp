@@ -186,14 +186,12 @@ public:
             else
             {
                 // Most significant kuint
-                const kuint transfer_mask {static_cast<kuint>((~static_cast<kuint>(0)) >> (sizeof(kuint) * 8 - shift))};
-                const kuint transfer_slice {static_cast<kuint>(m_value[1] & transfer_mask)};
+                const kuint transfered {static_cast<kuint>(m_value[1] << (sizeof(kuint) * 8 - shift))};
                 m_value[1] >>= shift;
 
                 // Less significant kuint
-                const uint64_t shift_transfered {sizeof(kuint) * 8 - shift};
                 m_value[0] >>= shift;
-                m_value[0] |= transfer_slice << shift_transfered;
+                m_value[0] |= transfered;
             }
 
             return *this;
@@ -226,14 +224,12 @@ public:
             else
             {
                 // Less significant kuint
-                const kuint transfer_mask {static_cast<kuint>((~static_cast<kuint>(0)) << (sizeof(kuint) * 8 - shift))};
-                const kuint transfer_slice {static_cast<kuint>(m_value[0] & transfer_mask)};
+                const kuint transfered {static_cast<kuint>(m_value[0] >> (sizeof(kuint) * 8 - shift))};
                 m_value[0] <<= shift;
 
                 // Most significant kuint
-                const uint64_t shift_transfered {sizeof(kuint) * 8 - shift};
                 m_value[1] <<= shift;
-                m_value[1] |= transfer_slice >> shift_transfered;
+                m_value[1] |= transfered;
             }
             return *this;
         }
@@ -704,6 +700,24 @@ public:
         }
     }
 
+    /** Slide the forward strand only, by one nucleotide (0b11 past the end of a sequence): add_nucleotide
+     * without the reverse strand, which reverse_lanes() gives whenever it is needed. m_rev is not updated.
+     * @return the forward super-k-mer
+     **/
+    inline const kpair& roll_forward(const kuint nucl)
+    {
+        m_fwd_prefix_buff >>= 4;
+        const kuint central_nucl {static_cast<kuint>((m_fwd_suffix_buff.m_value[m_cA_word] >> m_cA_off) & kuint{0b11})};
+        m_fwd_prefix_buff.m_value[m_cB_word] |= static_cast<kuint>(central_nucl << m_cB_off);
+
+        m_fwd_suffix_buff <<= 4;
+        m_fwd_suffix_buff |= nucl << 2;
+        m_fwd_suffix_buff &= m_mask;
+
+        m_fwd.m_pair = m_fwd_prefix_buff | m_fwd_suffix_buff;
+        return m_fwd.m_pair;
+    }
+
     inline Skmer<kuint>& add_empty_nucleotide()
     {
         // empty nucleotide
@@ -969,7 +983,14 @@ public:
      **/
     Skmer<kuint> reverse_complement(const Skmer<kuint>& skmer) const
     {
-        using kpair = typename Skmer<kuint>::pair;
+        Skmer<kuint> rc {reverse_lanes(skmer.m_pair), skmer.m_suff_size, skmer.m_pref_size};
+        mask_absent_nucleotides(rc);
+        return rc;
+    }
+
+    /** The same on the bare interleaved value, absent slots included (nothing is masked). **/
+    kpair reverse_lanes(const kpair& value) const
+    {
         constexpr uint64_t W {sizeof(kuint) * 8};
 
         // RC is a within-lane prefix<->suffix swap plus a per-nucleotide complement: the interleaving
@@ -981,8 +1002,8 @@ public:
             const kuint swapped {static_cast<kuint>(((w & m_rc_lo) << 2) | ((w & m_rc_hi) >> 2))};
             return static_cast<kuint>(swapped ^ m_rc_compl);
         };
-        kuint s0 {rc_word(skmer.m_pair.m_value[0])};
-        kuint s1 {rc_word(skmer.m_pair.m_value[1])};
+        kuint s0 {rc_word(value.m_value[0])};
+        kuint s1 {rc_word(value.m_value[1])};
 
         // Odd 2k-m: the central prefix lane maps to itself (complemented) and has no suffix partner.
         // The generic swap pairs it with its absent suffix half, so rewrite that one nibble: keep only
@@ -991,8 +1012,8 @@ public:
         {
             const uint64_t cbit {4 * (sk_size / 2)};                          // central prefix lane bit
             const kuint in_c {(cbit < W)
-                ? static_cast<kuint>((skmer.m_pair.m_value[0] >> cbit)       & kuint{0b11})
-                : static_cast<kuint>((skmer.m_pair.m_value[1] >> (cbit - W)) & kuint{0b11})};
+                ? static_cast<kuint>((value.m_value[0] >> cbit)       & kuint{0b11})
+                : static_cast<kuint>((value.m_value[1] >> (cbit - W)) & kuint{0b11})};
             const kuint out_c {static_cast<kuint>(in_c ^ kuint{0b10})};
             if (cbit < W) s0 = static_cast<kuint>((s0 & ~(static_cast<kuint>(0xF) << cbit))       | (out_c << cbit));
             else          s1 = static_cast<kuint>((s1 & ~(static_cast<kuint>(0xF) << (cbit - W))) | (out_c << (cbit - W)));
@@ -1000,9 +1021,29 @@ public:
 
         kpair out {s0, s1};
         out &= m_mask; // clear lanes beyond the skmer (the per-lane loop left this tail zero)
-        Skmer<kuint> rc {out, skmer.m_suff_size, skmer.m_pref_size};
-        mask_absent_nucleotides(rc);
-        return rc;
+        return out;
+    }
+
+    /** Reverse complement of an interleaved minimizer value (one word: 2m <= bits(kuint)). **/
+    kuint reverse_minimizer(const kuint mini) const
+    {
+        kuint rc {static_cast<kuint>((((mini & m_rc_lo) << 2) | ((mini & m_rc_hi) >> 2)) ^ m_rc_compl)};
+        if (m & 1)                                                 // central nucleotide: alone in its lane
+        {
+            const uint64_t shift {4 * (m / 2)};
+            const kuint central {static_cast<kuint>(((mini >> shift) & kuint{0b11}) ^ kuint{0b10})};
+            rc = static_cast<kuint>((rc & ~(static_cast<kuint>(0b11) << shift)) | (central << shift));
+        }
+        return static_cast<kuint>(rc & m_phi_mask);
+    }
+
+    /** Raw value of the super-k-mer on its reverse strand, as the sliding encoder builds it:
+     * `left_missing` nucleotides before the sequence read 0b00 on both strands, the `right_missing`
+     * ones after its end 0b11. **/
+    kpair reverse_strand(const kpair& forward, const uint64_t left_missing, const uint64_t right_missing) const
+    {
+        const kpair left_mask {m_absent_suff_masks[k - m - left_missing]};
+        return (reverse_lanes(forward) & ~left_mask) | m_absent_pref_masks[k - m - right_missing];
     }
 
     /** Rewrite a (masked) super-k-mer in its canonical orientation: the one whose
