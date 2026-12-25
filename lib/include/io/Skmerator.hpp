@@ -284,11 +284,17 @@ public:
         // query both reach this, so they stay consistent at any m (this is the v0.4.2 fix that
         // retired the old m>=7 CLI guard).
         //
-        // `ptr` is the position of the super-k-mer, in m_ptr_current's numbering.
-        void finalize_and_yield(const uint64_t ptr)
+        void finalize_and_yield()
         {
-            m_split_pending.clear();
-            m_split_idx = 0;
+            auto& sk = m_rator.m_yielded_skmer;
+            m_manip.canonicalize(sk);
+            emit_canonical(sk, m_manip.minimizer_is_ambiguous(sk));
+        }
+
+    private:
+        // Internal version for an unmasked forward window with cached ranks.
+        void finalize_at(const uint64_t ptr)
+        {
             if constexpr (TrackPos)
                 m_yield_pos = static_cast<int64_t>(ptr);
 
@@ -306,6 +312,13 @@ public:
             if (!one_word) [[unlikely]]
                 ambiguous = m_manip.minimizer_is_ambiguous(sk);
 
+            emit_canonical(sk, ambiguous);
+        }
+
+        void emit_canonical(Skmer<kuint>& sk, bool ambiguous)
+        {
+            m_split_pending.clear();
+            m_split_idx = 0;
             if (!ambiguous)
             {
                 m_manip.permute_minimizer_slot(sk);
@@ -342,6 +355,7 @@ public:
             return count >= 2;
         }
 
+    public:
         Iterator& operator++()
         {
             // cout << "operator++" << endl;
@@ -383,7 +397,7 @@ public:
                     if (skmer.m_pref_size + skmer.m_suff_size >= k - m)
                     {
                         m_rator.m_yielded_skmer = skmer;
-                        finalize_and_yield(m_ptr_last_round - m_buffer_capacity); // filled one ring turn ago
+                        finalize_at(m_ptr_last_round - m_buffer_capacity); // filled one ring turn ago
 
                         // Avoid jumping around the final condition of the do-while
                         if ((m_ptr_last_round & m_buffer_mask) == (m_ptr_current & m_buffer_mask))
@@ -448,7 +462,7 @@ public:
                 // -- Yield if needed
                 if (yield_oldest)
                 {
-                    finalize_and_yield(m_ptr_current - m_buffer_capacity);
+                    finalize_at(m_ptr_current - m_buffer_capacity);
                     if ((m_remaining_nucleotides + k - m) == 0) {
                         yield_needed = true;
                         break;
@@ -498,7 +512,7 @@ public:
             const kuint nucl {static_cast<kuint>((m_seq[m_ptr_current] >> 1) & 0b11U)};
             m_rator.m_yielded_skmer = m_manip.roll_forward(nucl);
             m_rator.m_yielded_skmer.m_pref_size = m_rator.m_yielded_skmer.m_suff_size = 0;
-            finalize_and_yield(m_ptr_current);
+            finalize_at(m_ptr_current);
             return *this;
         }
 
@@ -734,6 +748,19 @@ public:
                 std::cout << i << ":\t" << m_skmer_buffer_array[i] << "\t" << pp << std::endl;
             }
         }
+
+        // Public helpers for super-k-mers in either orientation.
+        void update_skmer_left_size(Skmer<kuint>& sk, orientation_t strand, uint64_t size)
+        { (strand == forward_c ? sk.m_pref_size : sk.m_suff_size) = static_cast<uint16_t>(size); }
+
+        void update_skmer_right_size(Skmer<kuint>& sk, orientation_t strand, uint64_t size)
+        { (strand == forward_c ? sk.m_suff_size : sk.m_pref_size) = static_cast<uint16_t>(size); }
+
+        uint16_t get_skmer_left_size(const Skmer<kuint>& sk, orientation_t strand) const
+        { return strand == forward_c ? sk.m_pref_size : sk.m_suff_size; }
+
+        uint16_t get_skmer_right_size(const Skmer<kuint>& sk, orientation_t strand) const
+        { return strand == forward_c ? sk.m_suff_size : sk.m_pref_size; }
 
     };
 

@@ -149,9 +149,14 @@ class SlidingWindow {
     std::vector<uint64_t> next;
 
 public:
+    void slide(std::vector<uint64_t> new_next) {
+        current = std::move(next);
+        next = std::move(new_next);
+    }
+
     // Shift by one column: fill(ids) overwrites the oldest buffer, which becomes the right column.
     template<typename Fill>
-    void slide(Fill&& fill) {
+    void slide_into(Fill&& fill) {
         std::swap(current, next);
         fill(next);
     }
@@ -669,7 +674,7 @@ class SortedVirtualSkmerList {
         };
 
         // 0 - sort the column ids based on kmers of the first column
-        window.slide([&](std::vector<uint64_t>& ids){ fill_column_ids(right_column_position, ids); });
+        window.slide_into([&](std::vector<uint64_t>& ids){ fill_column_ids(right_column_position, ids); });
         // cout << "order col " << 0 << "\t";
         // for (const auto& x : window.right())
         //     cout << x << ",";
@@ -695,7 +700,7 @@ class SortedVirtualSkmerList {
         // while there are columns, compute the next column, compute valid overlaps, merge them into VirtualSkmer
         while(right_column_position <= m_manip.k - m_manip.m ){
             // 1 - sort the column ids based on kmers
-            window.slide([&](std::vector<uint64_t>& ids){ fill_column_ids(right_column_position, ids); });
+            window.slide_into([&](std::vector<uint64_t>& ids){ fill_column_ids(right_column_position, ids); });
             // cout << "order col " << right_column_position << "\t";
             // for (const auto& x : window.right())
             //     cout << x << ",";

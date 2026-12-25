@@ -421,3 +421,24 @@ TEST(Skmerator, NarrowWordMatchesFullWidth)
     EXPECT_EQ(lo, 5u);
     EXPECT_EQ(hi, 6u);
 }
+
+TEST(Skmerator, PublicHelpers)
+{
+    std::string seq{"ACGTA"};
+    km::SkmerManipulator<uint32_t> manip{5, 2};
+    km::SeqSkmerator<uint32_t> gen{manip, seq};
+    auto it = gen.begin();
+    auto sk = *it;
+    it.update_skmer_left_size(sk, km::reverse_c, 1);
+    it.update_skmer_right_size(sk, km::reverse_c, 2);
+    EXPECT_EQ(it.get_skmer_left_size(sk, km::forward_c), 2);
+    EXPECT_EQ(it.get_skmer_right_size(sk, km::forward_c), 1);
+    gen.current_skmer() = sk;
+    it.finalize_and_yield();
+
+    km::sortedlist::util::SlidingWindow window;
+    window.slide({1, 2});
+    window.slide({3});
+    EXPECT_EQ(window.left(), (std::vector<uint64_t>{1, 2}));
+    EXPECT_EQ(window.right(), (std::vector<uint64_t>{3}));
+}
