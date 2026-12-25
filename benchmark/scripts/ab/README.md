@@ -1,4 +1,4 @@
-# ab/ — comparing two builds of sklib on varied data
+# ab/ - comparing two builds of sklib on varied data
 
 For refactorings that must not cost any time: seven dataset pairs of different sizes and natures,
 timed with both builds in alternation, on one thread. (The drivers one level up compare sklib with
