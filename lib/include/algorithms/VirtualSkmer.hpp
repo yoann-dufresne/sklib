@@ -10,6 +10,10 @@
 #include <memory>
 #include <numeric>
 #include <cassert>
+#include <bit>
+#ifdef __BMI2__
+#include <immintrin.h>
+#endif
 
 
 #include <algorithms/ColinearChaining.hpp>
@@ -1585,6 +1589,9 @@ public:
         std::vector<uint8_t>().swap(m_cache_sizes[b]);
         std::vector<uint32_t>().swap(m_ptbl[b]);
         m_ptbl_t[b] = 0;
+        std::vector<uint32_t>().swap(m_col_tbl[b]);
+        m_col_t[b].store(0, std::memory_order_relaxed);
+        m_searches[b].store(0, std::memory_order_relaxed);
         m_loaded[b].store(0, std::memory_order_relaxed);
     }
 
@@ -1642,18 +1649,16 @@ public:
     std::vector<uint8_t> query_skmer(const Skmer<kuint>& query) {
         const uint64_t bid {bucket_of(query)};
         const Skmer<kuint> trunc {km::truncate_skmer<kuint, kuint>(m_manip.k, m_manip.m, m_quotient_bits, query)};
-        const SkmerSpan<kuint> span = bucket(bid);
-        const auto [lo, hi] {prefix_range(bid, trunc)};
-        return km::sortedlist::search_kmers_in_span<kuint>(m_manip, span, trunc, lo, hi);
+        std::vector<uint8_t> out;
+        query_into(bid, trunc, out);
+        return out;
     }
 
     // Like query_skmer but writes flags into `out`, reusing its capacity (no per-query allocation).
     void query_skmer_into(const Skmer<kuint>& query, std::vector<uint8_t>& out) {
         const uint64_t bid {bucket_of(query)};
         const Skmer<kuint> trunc {km::truncate_skmer<kuint, kuint>(m_manip.k, m_manip.m, m_quotient_bits, query)};
-        const SkmerSpan<kuint> span = bucket(bid);
-        const auto [lo, hi] {prefix_range(bid, trunc)};
-        km::sortedlist::search_kmers_in_span_into<kuint>(m_manip, span, trunc, out, lo, hi);
+        query_into(bid, trunc, out);
     }
 
     // Driver path for gen > store (the wide query is parsed and routed elsewhere): search a known
@@ -1661,8 +1666,26 @@ public:
     // minimizer (bucket_of_phi_min) computed before down-conversion.
     void query_into(uint64_t bucket_id, const Skmer<kuint>& truncated_query, std::vector<uint8_t>& out) {
         const SkmerSpan<kuint> span = bucket(bucket_id);
+        const auto [first, last] {m_manip.get_valid_kmer_bounds(truncated_query)};
+        out.assign(last < first ? 0 : last - first + 1, 0);
+        if (out.empty()) return;
+        if (long_minimizer_runs(bucket_id)) {
+            // Exactly one search reaches the threshold, so exactly one thread builds the table.
+            if (m_searches[bucket_id].fetch_add(1, std::memory_order_relaxed) == COLUMN_TABLE_MIN_QUERIES)
+                build_column_tables(bucket_id);
+            if (m_col_t[bucket_id].load(std::memory_order_acquire) != 0) {
+                search_with_column_tables(bucket_id, span, truncated_query, first, last, out.data());
+                return;
+            }
+        }
         const auto [lo, hi] {prefix_range(bucket_id, truncated_query)};
-        km::sortedlist::search_kmers_in_span_into<kuint>(m_manip, span, truncated_query, out, lo, hi);
+        if (hi - lo < SCAN_MAX_RECORDS) {
+            scan_records(span, lo, hi, truncated_query, m_mini_mask, first, last, out.data());
+            return;
+        }
+        for (uint64_t c {first}; c <= last; ++c)
+            if (!out[c - first])                     // else settled by the record that answered a previous column
+                search_column(span, lo, hi, truncated_query, c, first, last, out.data());
     }
 
     std::vector<std::vector<uint8_t>> query_skmer_batch(const std::vector<Skmer<kuint>>& query_skmers) {
@@ -1711,6 +1734,23 @@ private:
         m_cache_sizes.assign(m_n_buckets, {});
         m_ptbl.assign(m_n_buckets, {});
         m_ptbl_t.assign(m_n_buckets, 0);
+        m_col_tbl.assign(m_n_buckets, {});
+        m_col_t = std::make_unique<std::atomic<uint8_t>[]>(m_n_buckets);
+        m_searches = std::make_unique<std::atomic<uint32_t>[]>(m_n_buckets);
+        m_mini_mask = m_manip.kmer_mask(0);
+        for (uint64_t c {1}; c <= k - m; ++c) m_mini_mask &= m_manip.kmer_mask(c);
+        const uint64_t record_bits {2 * (2 * k - m) - quotient_bits};
+        m_top_shift = record_bits > 64 ? record_bits - 64 : 0;
+        // Column key masks: the t most significant bits of each column's k-mer mask, for every t.
+        m_col_masks.resize((COLUMN_TABLE_MAX_BITS + 1) * (k - m + 1));
+        for (uint64_t c {0}; c <= k - m; ++c) {
+            uint64_t left {top_word(m_manip.kmer_mask(c))}, mask {0};
+            for (uint64_t t {1}; t <= COLUMN_TABLE_MAX_BITS; ++t) {
+                mask |= std::bit_floor(left);
+                left &= ~mask;
+                m_col_masks[t * (k - m + 1) + c] = mask;
+            }
+        }
         m_mini_bits = (2 * m >= quotient_bits) ? (2 * m - quotient_bits) : 0;
         m_loaded = std::make_unique<std::atomic<uint8_t>[]>(m_n_buckets); // value-initialized to 0
         m_load_mtx = std::make_unique<std::mutex>();
@@ -1774,8 +1814,8 @@ private:
     // t is chosen so the table stays ~1/8 of the bucket and never exceeds the minimizer width; a
     // bucket below PTBL_MIN_RECORDS keeps t=0 (whole-bucket range, i.e. exactly the old behaviour).
     void build_prefix_table(uint64_t b) {
-        static constexpr uint64_t PTBL_MIN_RECORDS {512};
-        static constexpr uint64_t PTBL_MAX_BITS {12};
+        static constexpr uint64_t PTBL_MIN_RECORDS {32};
+        static constexpr uint64_t PTBL_MAX_BITS {20};
         std::vector<uint32_t>& tbl = m_ptbl[b];
         const uint64_t n {m_count[b]};
         m_ptbl_t[b] = 0;
@@ -1809,6 +1849,106 @@ private:
         m_ptbl_t[b] = t;
     }
 
+    // Flags the k-mers of `query` (columns [first, last]) carried by the records [lo, hi] that agree
+    // with it on `filter`. One XOR settles every column of a record at once (see equal_columns), so
+    // over a few cache lines this beats any binary search: no unpredictable branch, no hole to skip.
+    void scan_records(const SkmerSpan<kuint>& span, int64_t lo, int64_t hi, const Skmer<kuint>& query,
+                      const typename Skmer<kuint>::pair& filter, uint64_t first, uint64_t last,
+                      uint8_t* found) const {
+        const auto key {query.m_pair & filter};
+        for (int64_t i {lo}; i <= hi; ++i) {
+            if (!((span.pair_at(i) & filter) == key)) continue;
+            const auto [eq_lo, eq_hi] {m_manip.equal_columns(span.pair_at(i) ^ query.m_pair)};
+            const auto [rec_lo, rec_hi] {m_manip.valid_kmer_bounds_of(span.pref(i), span.suff(i))};
+            const uint64_t c_lo {std::max({eq_lo, rec_lo, first})}, c_hi {std::min({eq_hi, rec_hi, last})};
+            for (uint64_t c {c_lo}; c <= c_hi; ++c) found[c - first] = 1;
+        }
+    }
+
+    // Whether bucket `b` keeps too few minimizer bits to tell its records apart (small m): at k=15 m=7
+    // the bucket id has consumed 12 of the 14 bits.
+    bool long_minimizer_runs(uint64_t b) const {
+        return m_mini_bits < 32 && (m_count[b] >> m_mini_bits) >= COLUMN_TABLE_MIN_RUN;
+    }
+
+    // Per-column tables, the way out for such buckets. The records valid at column c are sorted by
+    // their k-mer at c, so those sharing its top `t` bits lie between two bounds: slot p of column c
+    // holds the first valid record whose key is >= p. About n/16 slots per column, i.e. ~2 bytes per
+    // record at k=15 m=7. Built once a bucket has been searched enough to repay the pass over it.
+    void build_column_tables(uint64_t b) {
+        const uint64_t n {m_count[b]}, ncols {m_manip.k - m_manip.m + 1};
+        const uint64_t key_bits {std::min(m_mini_bits + 2 * (ncols - 1), COLUMN_TABLE_MAX_BITS)};
+        uint64_t t {0};
+        while (t < key_bits && (uint64_t{2} << t) <= n / COLUMN_TABLE_RECORDS_PER_SLOT) ++t;
+        const SkmerSpan<kuint> span {span_of(b)};
+        const uint64_t stride {(uint64_t{1} << t) + 1};
+        const uint64_t* masks {m_col_masks.data() + t * ncols};
+        std::vector<uint32_t>& tbl = m_col_tbl[b];
+        tbl.assign(ncols * stride, static_cast<uint32_t>(n));
+        for (uint64_t i {n}; i-- > 0; ) {
+            const uint64_t w {top_word(span.pair_at(i))};
+            const auto [s, e] {m_manip.valid_kmer_bounds_of(span.pref(i), span.suff(i))};
+            for (uint64_t c {s}; c <= e; ++c) tbl[c * stride + extract_bits(w, masks[c])] = static_cast<uint32_t>(i);
+        }
+        for (uint64_t c {0}; c < ncols; ++c)
+            for (uint64_t p {stride - 1}; p-- > 0; )
+                tbl[c * stride + p] = std::min(tbl[c * stride + p], tbl[c * stride + p + 1]);
+        m_col_t[b].store(static_cast<uint8_t>(t), std::memory_order_release);
+    }
+
+    void search_with_column_tables(uint64_t b, const SkmerSpan<kuint>& span, const Skmer<kuint>& query,
+                                   uint64_t first, uint64_t last, uint8_t* found) const {
+        const uint64_t t {m_col_t[b].load(std::memory_order_relaxed)}, stride {(uint64_t{1} << t) + 1};
+        const uint64_t* masks {m_col_masks.data() + t * (m_manip.k - m_manip.m + 1)};
+        const uint64_t w {top_word(query.m_pair)};
+        // Three passes, so that the cache misses of the columns (table slot, then record) overlap.
+        const uint32_t* slot[util::MAX_POSSIBLE_KMERS];
+        for (uint64_t c {first}; c <= last; ++c) {
+            slot[c] = m_col_tbl[b].data() + c * stride + extract_bits(w, masks[c]);
+            __builtin_prefetch(slot[c]);
+        }
+        for (uint64_t c {first}; c <= last; ++c) __builtin_prefetch(&span.pair_at(slot[c][0]));
+        for (uint64_t c {first}; c <= last; ++c)
+            if (!found[c - first])                   // else settled by the record that answered a previous column
+                search_column(span, slot[c][0], static_cast<int64_t>(slot[c][1]) - 1, query, c, first, last, found);
+    }
+
+    // Binary search of the k-mer at column c among the records [lo, hi], down to a run short enough to
+    // scan. Records without a k-mer at c are skipped: `mid` moves up to the next one that has it.
+    void search_column(const SkmerSpan<kuint>& span, int64_t lo, int64_t hi, const Skmer<kuint>& query,
+                       uint64_t c, uint64_t first, uint64_t last, uint8_t* found) const {
+        const auto& mask {m_manip.kmer_mask(c)};
+        const auto key {query.m_pair & mask};
+        while (hi - lo >= SCAN_MAX_RECORDS) {
+            const int64_t mid {(lo + hi) >> 1};
+            int64_t i {mid};
+            while (i <= hi && !m_manip.has_valid_kmer_of(span.pref(i), span.suff(i), c)) ++i;
+            const int order {i > hi ? -1 : key.compare3(span.pair_at(i) & mask)};
+            if (order < 0)      hi = mid - 1;
+            else if (order > 0) lo = i + 1;
+            else                lo = hi = i;
+        }
+        scan_records(span, lo, hi, query, mask, first, last, found);
+    }
+
+    // The 64 most significant bits of a stored record (all of them when it is narrower).
+    uint64_t top_word(const typename Skmer<kuint>::pair& p) const {
+        if constexpr (sizeof(kuint) == 4) return (static_cast<uint64_t>(p.m_value[1]) << 32) | p.m_value[0];
+        else return static_cast<uint64_t>((p >> m_top_shift).m_value[0]);
+    }
+
+    // Gathers the bits of `x` selected by `mask` into the low bits (order-preserving).
+    static uint64_t extract_bits(uint64_t x, uint64_t mask) {
+#ifdef __BMI2__
+        return _pext_u64(x, mask);
+#else
+        uint64_t r {0};
+        for (uint64_t out_bit {1}; mask != 0; mask &= mask - 1, out_bit <<= 1)
+            if (x & mask & -mask) r |= out_bit;
+        return r;
+#endif
+    }
+
     // [lo, hi] (inclusive) of the records that can match `truncated_query` in bucket `b`, from the
     // prefix table. Falls back to the whole bucket when the bucket has no table.
     std::pair<int64_t, int64_t> prefix_range(uint64_t b, const Skmer<kuint>& truncated_query) const {
@@ -1819,6 +1959,12 @@ private:
         const std::vector<uint32_t>& tbl = m_ptbl[b];
         return {static_cast<int64_t>(tbl[p]), static_cast<int64_t>(tbl[p + 1]) - 1};
     }
+
+    static constexpr int64_t SCAN_MAX_RECORDS {32};              // above: binary search, then scan
+    static constexpr uint64_t COLUMN_TABLE_MIN_RUN {64};         // mean records per minimizer value
+    static constexpr uint64_t COLUMN_TABLE_RECORDS_PER_SLOT {16};
+    static constexpr uint64_t COLUMN_TABLE_MAX_BITS {20};
+    static constexpr uint32_t COLUMN_TABLE_MIN_QUERIES {16};     // searches in a bucket before its table pays off
 
     SkmerManipulator<kuint> m_manip;
     uint64_t m_quotient_bits {0};            // top-b ψ-minimizer bits dropped from stored records
@@ -1834,6 +1980,12 @@ private:
     std::vector<std::vector<uint8_t>> m_cache_sizes;                    // 2 bytes per record
     std::vector<std::vector<uint32_t>> m_ptbl;      // per-bucket minimizer-prefix table (see build_prefix_table)
     std::vector<uint64_t> m_ptbl_t;                 // per-bucket prefix width in bits (0 = no table)
+    std::vector<std::vector<uint32_t>> m_col_tbl;   // per-bucket column tables (see build_column_tables)
+    std::unique_ptr<std::atomic<uint8_t>[]> m_col_t;        // their key width in bits (0 = not built), set last
+    std::unique_ptr<std::atomic<uint32_t>[]> m_searches;    // searches seen by each bucket with long minimizer runs
+    std::vector<uint64_t> m_col_masks;              // [t * ncols + c]: top t bits of column c's k-mer mask
+    typename Skmer<kuint>::pair m_mini_mask;        // stored minimizer slot
+    uint64_t m_top_shift {0};                       // shift putting a record's 64 top bits in the low word
     uint64_t m_mini_bits {0};                       // bits of the STORED minimizer slot = 2m - b
     // Per-bucket "is m_cache[b] populated" flags, atomic so query threads can check without taking
     // the lock. Held via unique_ptr (atomics aren't movable) to keep the reader move-constructible.

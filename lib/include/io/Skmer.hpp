@@ -3,6 +3,7 @@
 #include <array>
 #include <vector>
 #include <algorithm>
+#include <bit>
 #include <stdexcept>
 #include <string>
 #include <assert.h>
@@ -1425,6 +1426,31 @@ public:
         if (a < b) return -1;
         else if (a > b) return 1;
         else return 0;
+    }
+
+    /** Columns at which two super-k-mers hold the same k-mer value, as an inclusive interval [lo, hi]
+     * (empty when hi < lo). `diff` is the XOR of their pairs and must be zero on the minimizer slot.
+     * Column c keeps the c innermost suffix nucleotides and the k-m-c innermost prefix ones, so the
+     * outermost-matching nucleotide of each lane bounds the interval. The caller still has to clip it
+     * to the k-mers each side really carries (an absent nucleotide reads as 0b11). **/
+    std::pair<uint64_t, uint64_t> equal_columns(const kpair& diff) const {
+        const uint64_t pref_diff {(bit_width_of(diff.m_value[0] & m_rc_lo, diff.m_value[1] & m_rc_lo) + 3) / 4};
+        const uint64_t suff_diff {(bit_width_of(diff.m_value[0] & m_rc_hi, diff.m_value[1] & m_rc_hi) + 3) / 4};
+        return {pref_diff, k - m - suff_diff};
+    }
+
+    /** 1 + index of the highest set bit of the two-word integer (lo, hi), or 0 when it is null. **/
+    static uint64_t bit_width_of(const kuint lo, const kuint hi) {
+        if constexpr (sizeof(kuint) == 4)
+            return std::bit_width((static_cast<uint64_t>(hi) << 32) | lo);
+        else {
+            constexpr uint64_t limbs {sizeof(kuint) / 8};
+            for (uint64_t w {2 * limbs}; w-- > 0; ) {
+                const uint64_t x {static_cast<uint64_t>((w >= limbs ? hi : lo) >> (64 * (w % limbs)))};
+                if (x) return 64 * w + std::bit_width(x);
+            }
+            return 0;
+        }
     }
 
     /** Check if a skmer has a kmer starting at the given position.
