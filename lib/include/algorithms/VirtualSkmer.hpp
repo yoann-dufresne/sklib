@@ -870,8 +870,8 @@ class SortedVirtualSkmerList {
     // Reused scratch for get_candidate_overlaps' hash join (array-based chaining over the right
     // column's overlap (k-1)-mer keys), so the join is O(R+L) with no per-column sort / binary search.
     std::vector<typename Skmer<kuint>::pair> m_gco_keys;   // right column's overlap keys (parallel to right_column)
-    std::vector<int32_t> m_gco_head;                       // hash bucket -> first right index in its chain, or -1
-    std::vector<int32_t> m_gco_next;                       // right index -> next index in the same chain, or -1
+    std::vector<uint32_t> m_gco_head;                       // hash bucket -> first right index in its chain, or UINT32_MAX
+    std::vector<uint32_t> m_gco_next;                       // right index -> next index in the same chain, or UINT32_MAX
     // Column CSR over the enumeration (build_enumeration_csr): column c's valid ids are
     // m_csr_idx[m_csr_off[c] .. m_csr_off[c+1]). Members so the buffers are reused across the
     // buckets a single compactor processes instead of being reallocated per bucket.
@@ -1049,6 +1049,7 @@ class SortedVirtualSkmerList {
         const size_t R {right_column.size()};
         const size_t L {left_column.size()};
         if (R == 0 || L == 0) return;
+        if (R > UINT32_MAX) throw std::length_error("Too many records in a column");
 
         // Join the two columns on their shared overlap (k-1)-mer (key = extract_prefix_suffix at
         // left_position+1) with an array-based chaining hash instead of a sort + per-left binary
@@ -1066,18 +1067,18 @@ class SortedVirtualSkmerList {
         size_t cap {1};
         while (cap < (R << 1)) cap <<= 1;                 // power-of-two table, load factor < 0.5
         const size_t mask {cap - 1};
-        m_gco_head.assign(cap, -1);
+        m_gco_head.assign(cap, UINT32_MAX);
         m_gco_next.resize(R);
         for (size_t j {0}; j < R; ++j) {
             const size_t h {hash_kpair(m_gco_keys[j]) & mask};
             m_gco_next[j] = m_gco_head[h];
-            m_gco_head[h] = static_cast<int32_t>(j);
+            m_gco_head[h] = static_cast<uint32_t>(j);
         }
 
         for (size_t suffix_pos {0}; suffix_pos < L; ++suffix_pos) {
             assert(left_column[suffix_pos] < skmer_enumeration.size());
             const kpair key {m_manip.extract_prefix_suffix(skmer_enumeration[left_column[suffix_pos]], left_position + 1)};
-            for (int32_t j {m_gco_head[hash_kpair(key) & mask]}; j >= 0; j = m_gco_next[static_cast<size_t>(j)])
+            for (uint32_t j {m_gco_head[hash_kpair(key) & mask]}; j != UINT32_MAX; j = m_gco_next[static_cast<size_t>(j)])
                 if (m_gco_keys[static_cast<size_t>(j)] == key)
                     candidate_overlaps.emplace_back(suffix_pos, static_cast<uint64_t>(j));
         }
