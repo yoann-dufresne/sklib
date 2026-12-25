@@ -1778,7 +1778,7 @@ private:
         const uint64_t n {m_count[b]};
         m_ptbl_t[b] = 0;
         tbl.clear();
-        if (n < PTBL_MIN_RECORDS || m_mini_bits == 0) return;
+        if (n < PTBL_MIN_RECORDS || n > UINT32_MAX || m_mini_bits == 0) return;
         // The table indexes the TOP bits of the stored minimizer, read through
         // SkmerManipulator::minimizer() — which returns the pair's LOW WORD. When the stored
         // minimizer is wider than one word (2m - b > 8*sizeof(kuint), reachable as soon as k - m is
@@ -1826,7 +1826,7 @@ private:
     // Whether bucket `b` keeps too few minimizer bits to tell its records apart (small m): at k=15 m=7
     // the bucket id has consumed 12 of the 14 bits.
     bool long_minimizer_runs(uint64_t b) const {
-        return m_mini_bits < 32 && (m_count[b] >> m_mini_bits) >= COLUMN_TABLE_MIN_RUN;
+        return m_count[b] <= UINT32_MAX && m_mini_bits < 32 && (m_count[b] >> m_mini_bits) >= COLUMN_TABLE_MIN_RUN;
     }
 
     // Per-column tables, the way out for such buckets. The records valid at column c are sorted by
@@ -1846,6 +1846,8 @@ private:
         for (uint64_t i {n}; i-- > 0; ) {
             const uint64_t w {top_word(span.pair_at(i))};
             const auto [s, e] {m_manip.valid_kmer_bounds_of(span.pref(i), span.suff(i))};
+            if (s >= ncols || e >= ncols)
+                throw std::runtime_error("Invalid flank size in sorted skmer list");
             for (uint64_t c {s}; c <= e; ++c) tbl[c * stride + extract_bits(w, masks[c])] = static_cast<uint32_t>(i);
         }
         for (uint64_t c {0}; c < ncols; ++c)
@@ -1865,7 +1867,8 @@ private:
             slot[c] = m_col_tbl[b].data() + c * stride + extract_bits(w, masks[c]);
             __builtin_prefetch(slot[c]);
         }
-        for (uint64_t c {first}; c <= last; ++c) __builtin_prefetch(&span.pair_at(slot[c][0]));
+        // An empty trailing range starts one past the end. Do not bind a reference there.
+        for (uint64_t c {first}; c <= last; ++c) __builtin_prefetch(span.m_pairs + slot[c][0]);
         for (uint64_t c {first}; c <= last; ++c)
             if (!found[c - first])                   // else settled by the record that answered a previous column
                 search_column(span, slot[c][0], static_cast<int64_t>(slot[c][1]) - 1, query, c, first, last, found);
