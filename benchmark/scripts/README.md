@@ -107,6 +107,7 @@ generator (`plot.py`) sit at the top level. Everything else is grouped by role:
 | `producer/` | isolated super-k-mer producer throughput + bit-exact digest gate | `producer_{bench,median,setcheck,perf}.sh` |
 | `profiling/` | construct/set-op perf attribution | `flamegraph_construct.sh`, `diag_perf.sh`, `construct_scaling.sh`, `diag_plot.py`; `bottleneck/` = set-op `_size`-vs-materialize decomposition + `perf` categorisation |
 | `microbench/` | isolated single-thread set-op microbench + a focused KMC-vs-sklib joint compare | `union_bench.sh` / `union_ab.sh` (see [`../union_bench/README.md`](../union_bench/README.md)), `setop_joint_compare.sh` + `setop_joint_report.py` |
+| `ab/` | two builds of sklib against each other on seven varied dataset pairs | `datasets.sh`, `ab.sh`, `ab_table.py` ([README](ab/README.md)) |
 | `verify/` | correctness vs the KMC oracle (set-equality, determinism) | `large_scale_e2e.sh`, `greedy_chaining_verif.sh`, `rechain_verif.sh` |
 
 - `setop_rechain.sh` + `rechain_report.py` → the re-chaining study ([journal](../results/journals/SETOP_RECHAIN.md)); `verify/rechain_verif.sh` is its correctness gate.
