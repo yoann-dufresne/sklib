@@ -44,6 +44,7 @@
 #include <vector>
 
 #include <kseq++/seqio.hpp>
+#include <io/SequenceReader.hpp>
 #include <io/Skmer.hpp>
 #include <io/Skmerator.hpp>
 #include <algorithms/SkmerBucketWriter.hpp>
@@ -192,9 +193,9 @@ void parallel_build_phase1(const std::string& input_path,
     // Reader (this thread): one sequence at a time, split into chunk items. kseq reuses rec.seq, so
     // each sequence is copied once into a shared_ptr the chunks reference.
     try {
-        klibpp::SeqStreamIn ksi(input_path.c_str());
+        km::SequenceReader reader(input_path);
         klibpp::KSeq rec;
-        while (ksi >> rec) {
+        while (reader.next(rec)) {
             if (rec.seq.length() < k) continue;                    // matches FileSkmerator::init_record
             auto seq = std::make_shared<const std::string>(rec.seq);
             const int64_t L {static_cast<int64_t>(seq->size())};

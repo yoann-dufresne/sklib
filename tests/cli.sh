@@ -37,6 +37,39 @@ for q in "-i b.fa -t 1" "-i b.fa -t 4" "$B"; do
     [ "$(tr -d ',\n' <out)" = 111110000000000000000 ] || bad "query $q: values out of order: $(tr '\n' ' ' <out)"
 done
 
+# ---- unreadable inputs and unwritable outputs are errors ----
+{ echo '>r'; for i in $(seq 3000); do echo $A$RANDOM$B; done; } | tr 0-9 ACGTACGTAC | gzip >all.gz
+head -c $(($(stat -c %s all.gz) / 2)) all.gz >cut.gz
+echo previous >kept
+for input in absent.fa . cut.gz; do
+    for options in "-t 1" "-t 4" "--max-ram 1G" "--ascii"; do
+        rm -f X; expect 1 construct -k 21 -m 11 $options -f $input -o X
+        [ -e X ] && bad "construct $options -f $input left an output behind"
+    done
+    expect 1 query -t 1 -l A -i $input
+    expect 1 query -t 4 -l A -i $input
+done
+expect 1 query -l A -i absent.fa -o kept
+[ "$(cat kept)" = previous ] || bad "query with a missing input erased its output"
+expect 1 query -l absent.sskm $A
+expect 1 setop --op union -a A -b absent.sskm -o X
+for output in . nodir/x; do expect 1 construct -k 21 -m 11 --ascii -f a.fa -o $output; done
+expect 1 construct -k 21 -m 11 -f a.fa -o .
+if [ -e /dev/full ]; then
+    expect 1 construct -k 21 -m 11 --ascii -f a.fa -o /dev/full
+    expect 1 query -l A -i a.fa -o /dev/full
+    expect 1 setop --op union -a A -b B -o /dev/full
+    "$SSKM" construct -k 21 -m 11 -f a.fa >/dev/full 2>err && bad "construct to a full stdout succeeds"
+    "$SSKM" query -l A -i a.fa >/dev/full 2>err && bad "query to a full stdout succeeds"
+    "$SSKM" setop -a A -b B --sizes >/dev/full 2>err && bad "setop --sizes to a full stdout succeeds"
+fi
+# Pipes stay usable, and an empty file is a valid input without any k-mer.
+"$SSKM" construct -k 21 -m 11 -o P <a.fa || bad "construct from stdin fails"
+same A P "construct from stdin differs"
+"$SSKM" construct -k 21 -m 11 -f <(gzip -c a.fa) -o P || bad "construct from a pipe fails"
+same A P "construct from a pipe differs"
+: >empty.fa; expect 0 construct -k 21 -m 11 -f empty.fa -o E; expect 0 query -l A -i empty.fa
+
 # ---- end ----
 [ $failures = 0 ] && echo "all command line checks passed"
 exit $((failures > 0))

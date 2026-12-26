@@ -226,14 +226,17 @@ int run_query(const QueryOptions& opts) {
     }
     std::ofstream out_file;
     std::ostream* os = &std::cout;
-    if (opts.output_file) {
-        try {
+    try { // before the output is opened, which truncates it
+        if (opts.input_file)
+            km::SequenceReader::check_readable(*opts.input_file);
+        if (opts.output_file)
             km::require_output_is_not_input(*opts.output_file,
                                             {opts.list_file, opts.input_file.value_or("")});
-        } catch (const std::exception& e) {
-            std::cerr << e.what() << std::endl;
-            return 1;
-        }
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
+    if (opts.output_file) {
         out_file.open(*opts.output_file);
         if (!out_file) {
             std::cerr << "Error opening output file: " << *opts.output_file << std::endl;
@@ -286,6 +289,12 @@ int run_query(const QueryOptions& opts) {
         });
     } catch (const std::exception& e) {
         std::cerr << e.what() << std::endl;
+        return 1;
+    }
+
+    os->flush();
+    if (!*os) {
+        std::cerr << "Error writing query results to " << opts.output_file.value_or("the standard output") << std::endl;
         return 1;
     }
 

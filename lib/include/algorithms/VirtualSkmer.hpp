@@ -1214,12 +1214,12 @@ class SortedVirtualSkmerList {
 template<typename kuint>
 class VirtualSkmerSerializer {
 public:
+    // save() and save_ascii() throw std::runtime_error if the file cannot be written.
     static void save(const SortedVirtualSkmerList<kuint>& list, const std::string& filename) {
         std::ofstream outFile(filename, std::ios::binary);
 
         if (outFile.fail()) {
-            std::cerr << "Error opening file for writing: " << filename << std::endl;
-            return outFile.close();
+            throw std::runtime_error("Error opening file for writing: " + filename);
         }
 
         // VSKMER_4 header with a single bucket covering the whole list (lower bound 0). The record
@@ -1241,8 +1241,7 @@ public:
         outFile.write(reinterpret_cast<const char*>(&only), sizeof(BucketDirEntry));
 
         if (!outFile) {
-            std::cerr << "Error writing header to file: " << filename << std::endl;
-            return;
+            throw std::runtime_error("Error writing header to file: " + filename);
         }
 
         // Payload in the VSKMER_6 split layout (pairs, then size bytes).
@@ -1252,11 +1251,9 @@ public:
             if (!bytes.empty()) outFile.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         }
 
-        int went_good = outFile.good() ? true : false;
-        if(!went_good){
-            std::cerr << "Error in the writing of the skmer to disk to file: " << filename << std::endl;
-        }
-        return outFile.close();
+        outFile.close(); // flushes: a full disk may only show here
+        if (!outFile.good())
+            throw std::runtime_error("Error writing skmers to file: " + filename);
     }
 
     // ---- Incremental binary serialization (VSKMER_4, bucketed) ----
@@ -1342,8 +1339,7 @@ public:
         std::ofstream outFile(filename);
 
         if (outFile.fail()) {
-            std::cerr << "Error opening file for writing: " << filename << std::endl;
-            return outFile.close();
+            throw std::runtime_error("Error opening file for writing: " + filename);
         }
 
         const uint64_t k = list.m_manip.k;
@@ -1356,8 +1352,7 @@ public:
         outFile << k << " " << m << " " << count << "\n";
 
         if (!outFile) {
-            std::cerr << "Error writing header to file: " << filename << std::endl;
-            return;
+            throw std::runtime_error("Error writing header to file: " + filename);
         }
 
         static const char nucleotides[] = {'A', 'C', 'T', 'G'};
@@ -1393,9 +1388,9 @@ public:
             outFile << "\n";
         }
 
+        outFile.close(); // flushes: a full disk may only show here
         if (!outFile.good())
-            std::cerr << "Error writing skmers to file: " << filename << std::endl;
-        return outFile.close();
+            throw std::runtime_error("Error writing skmers to file: " + filename);
     }
 
     /** Loads the sorted virtual skmer list from disk and creates a new manipulator

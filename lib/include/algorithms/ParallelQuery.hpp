@@ -29,6 +29,7 @@
 #include <utility>
 
 #include <kseq++/seqio.hpp>
+#include <io/SequenceReader.hpp>
 #include <io/Skmer.hpp>
 #include <io/Skmerator.hpp>
 #include <algorithms/VirtualSkmer.hpp>
@@ -132,13 +133,23 @@ public:
         m_cv.notify_one();
     }
 
-    // Drains batches in sequence order until every batch has been emitted. Runs on the main thread.
+    // Called when a worker fails: some batches will never come, so run() must stop waiting for them.
+    void abort() {
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_aborted = true;
+        }
+        m_cv.notify_one();
+    }
+
+    // Drains batches in sequence order until every batch has been emitted (or abort() was called).
+    // Runs on the main thread.
     void run() {
         std::vector<std::string> drained;
         std::unique_lock<std::mutex> lock(m_mtx);
-        while (m_next_emit < m_total) {
+        while (m_next_emit < m_total && !m_aborted) {
             m_cv.wait(lock, [&]{
-                return m_next_emit >= m_total || m_ready.find(m_next_emit) != m_ready.end();
+                return m_aborted || m_next_emit >= m_total || m_ready.find(m_next_emit) != m_ready.end();
             });
             // Detach the longest contiguous run of ready batches, then write it without the lock.
             for (auto it = m_ready.find(m_next_emit); it != m_ready.end(); it = m_ready.find(m_next_emit)) {
@@ -159,6 +170,7 @@ private:
     std::ostream& m_os;
     std::unordered_map<uint64_t, std::string> m_ready; // completed-but-not-yet-emitted batch texts
     uint64_t m_next_emit {0};
+    bool m_aborted {false};
     uint64_t m_total {UINT64_MAX}; // unknown until the producer finishes reading the input
     std::mutex m_mtx;
     std::condition_variable m_cv;
@@ -284,6 +296,7 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
             if (!first_err) first_err = std::current_exception();
             cv_item.notify_all();
             cv_space.notify_all();
+            sink.abort();
         }
     };
 
@@ -291,7 +304,9 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
     workers.reserve(nw);
     for (unsigned t {0}; t < nw; ++t) workers.emplace_back(worker);
 
-    // Reader (this thread): slice the input into items, in input order.
+    // Reader (this thread): slice the input into items, in input order. Its own error is kept apart
+    // from the workers': they still have to finish the items already queued, which the sink waits for.
+    std::exception_ptr reader_err;
     uint64_t idx {0};
     auto emit = [&](WorkItem&& wi) {
         wi.idx = idx++;
@@ -302,11 +317,11 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
         cv_item.notify_one();
     };
     try {
-        klibpp::SeqStreamIn ksi(filename.c_str());
+        km::SequenceReader input(filename);
         klibpp::KSeq rec;
         WorkItem acc;
         int64_t acc_bp {0};
-        while (ksi >> rec) {
+        while (input.next(rec)) {
             if (rec.seq.length() < k) continue;             // matches FileSkmerator::init_record
             auto seq = std::make_shared<const std::string>(rec.seq);
             const int64_t L {static_cast<int64_t>(seq->size())};
@@ -329,8 +344,7 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
         }
         if (!acc.whole.empty()) emit(std::move(acc));
     } catch (...) {
-        std::lock_guard<std::mutex> lk(mtx);
-        if (!first_err) first_err = std::current_exception();
+        reader_err = std::current_exception();
     }
     {
         std::lock_guard<std::mutex> lk(mtx);
@@ -343,6 +357,7 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
 
     for (std::thread& w : workers) w.join();
     if (first_err) std::rethrow_exception(first_err);
+    if (reader_err) std::rethrow_exception(reader_err);
 }
 
 // Sequential file query for the dual-width (gen >= store) path: parse at the full `gen` width,

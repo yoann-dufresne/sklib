@@ -5,6 +5,7 @@
 #include <bit>
 #include <kseq++/seqio.hpp>
 
+#include <io/SequenceReader.hpp>
 #include <io/Skmer.hpp>
 
 
@@ -786,6 +787,8 @@ public:
 // ----------------------- FILE ITERATOR ---------------------------
 
 
+// Super-k-mers of a FASTA/FASTQ file. begin() throws std::runtime_error if the file cannot be opened,
+// and the iteration throws if it is truncated or corrupted.
 template <typename kuint>
 class FileSkmerator
 {
@@ -812,7 +815,7 @@ public:
     private:
         // Sequence file related attributes
         FileSkmerator<kuint>& m_rator;
-        std::unique_ptr<klibpp::SeqStreamIn> m_ptr;
+        std::unique_ptr<km::SequenceReader> m_ptr;
         klibpp::KSeq m_record;
         // skmer sequence enumerator
         SeqSkmerator<kuint> m_seq_rator;
@@ -820,7 +823,7 @@ public:
 
     protected:
         // Construct an iterator without control on the file stream
-        Iterator(FileSkmerator<kuint>& skmerator, std::unique_ptr<klibpp::SeqStreamIn> stream_ptr)
+        Iterator(FileSkmerator<kuint>& skmerator, std::unique_ptr<km::SequenceReader> stream_ptr)
             : m_rator(skmerator), m_ptr(std::move(stream_ptr))
             // Bind the per-sequence enumerator to m_record.seq once. kseq reuses that string
             // object across records (only its contents change), so the binding stays valid and we
@@ -835,14 +838,14 @@ public:
 
         // Construct a new file stream from the filename
         Iterator(FileSkmerator<kuint>& skmerator)
-            : Iterator ( skmerator, std::make_unique<klibpp::SeqStreamIn>(skmerator.m_filename.c_str()) )
+            : Iterator ( skmerator, std::make_unique<km::SequenceReader>(skmerator.m_filename) )
         {}
 
         void init_record()
         {
             do
             {
-                if ((*m_ptr) >> m_record)
+                if (m_ptr->next(m_record))
                 {
                     // If sequence is too short, skip it
                     if (m_record.seq.length() < m_rator.m_manip.k) {

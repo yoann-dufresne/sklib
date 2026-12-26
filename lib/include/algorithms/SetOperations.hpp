@@ -712,9 +712,9 @@ inline uint64_t materialize_setop(BucketedSkmerListReader<store>& A, BucketedSkm
 
     VirtualSkmerSerializer<store>::patch_directory(out, dir);
     VirtualSkmerSerializer<store>::patch_count(out, writer.total_records);
+    out.close(); // flushes: a full disk may only show here
     if (out.fail())
-        throw std::runtime_error("Error patching header/directory in file: " + out_path);
-    out.close();
+        throw std::runtime_error("Error writing file: " + out_path);
 
     uint64_t total_kmers {0};
     for (unsigned t {0}; t < nthr; ++t) total_kmers += kmers[t];
@@ -1095,9 +1095,9 @@ inline MultiSetOpResult multi_setop(BucketedSkmerListReader<store>& A, BucketedS
     for (size_t ci {0}; ci < nout; ++ci) {
         VirtualSkmerSerializer<store>::patch_directory(outs[ci], dirs[ci]);
         VirtualSkmerSerializer<store>::patch_count(outs[ci], channels[ci].total_records);
+        outs[ci].close(); // flushes: a full disk may only show here
         if (outs[ci].fail())
-            throw std::runtime_error("Error patching header/directory in file: " + *specs[ci].path);
-        outs[ci].close();
+            throw std::runtime_error("Error writing file: " + *specs[ci].path);
     }
 
     SetSizes total;

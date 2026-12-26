@@ -4,6 +4,7 @@
 #include <kseq++/seqio.hpp>
 
 #include <io/Kmer.hpp>
+#include <io/SequenceReader.hpp>
 
 
 #ifndef KMERATOR_H
@@ -33,7 +34,7 @@ public:
     {
     protected:
         // Construct an iterator without control on the file stream
-        Iterator(FileKmerator& kmerator, std::unique_ptr<klibpp::SeqStreamIn> stream_ptr)
+        Iterator(FileKmerator& kmerator, std::unique_ptr<km::SequenceReader> stream_ptr)
             : m_rator(kmerator), m_manip(kmerator.m_manip), m_ptr(std::move(stream_ptr))
             , m_remaining_kmers(0), m_seq_idx(0)
         {
@@ -50,14 +51,14 @@ public:
         }
         // Construct a new file stream from the filename
         Iterator(FileKmerator& kmerator)
-            : Iterator ( kmerator, std::make_unique<klibpp::SeqStreamIn>(kmerator.m_filename.c_str()) )
+            : Iterator ( kmerator, std::make_unique<km::SequenceReader>(kmerator.m_filename) )
         {}
 
         void init_record()
         {
             do
             {
-                if ((*m_ptr) >> m_record)
+                if (m_ptr->next(m_record))
                 {
                     // If sequence is too short, skip it
                     if (m_record.seq.length() < m_rator.m_manip.k) {
@@ -126,7 +127,7 @@ public:
     private:
         FileKmerator<kuint>& m_rator;
         KmerManipulator<kuint>& m_manip;
-        std::unique_ptr<klibpp::SeqStreamIn> m_ptr;
+        std::unique_ptr<km::SequenceReader> m_ptr;
 
         klibpp::KSeq m_record;
         uint64_t m_remaining_kmers;

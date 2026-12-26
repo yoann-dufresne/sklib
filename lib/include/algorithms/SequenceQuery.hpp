@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <kseq++/seqio.hpp>
+#include <io/SequenceReader.hpp>
 #include <io/Skmer.hpp>
 #include <io/Skmerator.hpp>
 
@@ -68,19 +69,19 @@ private:
     typename km::SeqSkmerator<kuint>::Iterator m_it;
 };
 
-// Query every record of a FASTA/FASTQ file, in order.
+// Query every record of a FASTA/FASTQ file, in order. Throws if the file cannot be read.
 template<typename kuint, typename Search>
 void query_file(km::SkmerManipulator<kuint>& manip, const std::string& filename, std::ostream& os, Search&& search) {
     constexpr size_t FLUSH_BYTES {1 << 16};
     SequenceQuerier<kuint> querier{manip};
-    klibpp::SeqStreamIn input(filename.c_str());
+    km::SequenceReader input(filename);
     klibpp::KSeq record;
     std::string text;
     auto flush = [&]() {
         os.write(text.data(), static_cast<std::streamsize>(text.size()));
         text.clear();
     };
-    while (input >> record) {
+    while (input.next(record)) {
         querier.query(record.seq, search, text);
         if (text.size() >= FLUSH_BYTES) flush();
     }

@@ -544,9 +544,9 @@ void build_bucketed(const SortedListBuildParams& params, uint64_t quotient_bits 
 
         km::sortedlist::VirtualSkmerSerializer<store>::patch_directory(out, dir);
         km::sortedlist::VirtualSkmerSerializer<store>::patch_count(out, total);
+        out.close(); // flushes: a full disk may only show here
         if (out.fail())
-            throw std::runtime_error("Error patching header/directory in file: " + output_path);
-        out.close();
+            throw std::runtime_error("Error writing file: " + output_path);
     }
 
     if (sklib_timing) {
@@ -580,8 +580,8 @@ inline uint64_t quotient_bits_for(const SortedListBuildParams& params) {
 // Build the list described by `params` and write it to params.output_path.
 // `gen` must be the type of select_generation_width_bytes(k, m) bytes, `store` that of
 // select_width_bytes(2 * (2k - m) - quotient_bits), with quotient_bits = quotient_bits_for(params)
-// (see dispatch_width_bytes). I/O errors are not all reported: neither a missing input nor an
-// unwritable output path throws.
+// (see dispatch_width_bytes). Throws std::runtime_error if the input cannot be read (missing,
+// truncated...) or the output cannot be written.
 //
 // Bucketing needs a seekable regular
 // file (to patch the header count) and the raw binary layout; ASCII output and
