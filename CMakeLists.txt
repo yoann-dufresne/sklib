@@ -5,7 +5,9 @@ set(PROJECT_DESCRIPTION "Sorted k-mer library — compact sort and query of k-me
 
 # set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/modules)
 
-cmake_policy(SET CMP0135 NEW)
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
 
 # When sklib is a part of another project (add_subdirectory, FetchContent), only the library is built
 # by default, and the build type is left to that project.
