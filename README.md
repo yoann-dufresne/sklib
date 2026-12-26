@@ -25,14 +25,12 @@ On Ubuntu 24.04:
 sudo apt install clang-18 cmake make git zlib1g-dev libbz2-dev
 git clone https://github.com/yoann-dufresne/sklib.git
 cd sklib
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
+cmake -S . -B build -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
 cmake --build build -j4
 ```
 
 The tool is `build/bin/sskm`. (`build/bin/sskm-produce`, next to it, is a profiling tool you do not need.)
 
-* **Always pass `-DCMAKE_BUILD_TYPE=Release`.** Without it the code is compiled without optimisation and runs several times slower.
 * The build targets the CPU of the machine that compiles it (`-march=native`). If you compile on one machine and run on others (cluster, container image), add `-DPORTABLE_BUILD=ON`.
 * `-DWITH_TESTS=OFF` skips the tests and the googletest download.
 
@@ -51,6 +49,7 @@ sskm construct -k 21 -m 11 -f b.fa -o b.sskm
 
 sskm query -l a.sskm ACGTTGCATGCAAGGCTTACG    # prints 1: this 21-mer is in a
 sskm query -l a.sskm AAAAAAAAAAAAAAAAAAAAA    # prints 0: this one is not
+sskm query -l a.sskm ACGTTGCATGCAAGGCTTACGGTT # prints 1,1,0,0: its four 21-mers, in order
 
 sskm setop --sizes -a a.sskm -b b.sskm
 ```
@@ -67,8 +66,6 @@ A	13
 B	13
 ```
 
-(The single-sequence form of `query` also writes `PRINTING RESULT` to stderr.)
-
 ## Using `sskm`
 
 `sskm <command> --help` lists every option.
@@ -82,14 +79,10 @@ B	13
 ### Input files
 
 * FASTA or FASTQ, plain or gzip-compressed, any number of records.
-* `A`, `C`, `G`, `T`, upper or lower case. **Other characters are not rejected: each one is silently read as one of the four bases** (`N` becomes `G`). To skip them, split the sequences first:
-
-  ```bash
-  awk '{sub(/\r$/,"")} /^>/{if(NR>1)print ""; print; next} {printf "%s",$0} END{print ""}' input.fa |
-    sed -E '/^>/!s/[^ACGTacgt]+/\n>split\n/g' > clean.fa
-  ```
+* `A`, `C`, `G`, `T`, upper or lower case; `U` is read as `T`. A k-mer that contains any other character (`N`, IUPAC codes, gaps) is not a k-mer: `construct` leaves it out, `query` reports it as absent.
 * Sequences shorter than `k` are ignored.
-* Check your paths: **`construct` does not report a missing input file (you get an empty list) nor an output path it cannot write**, and `query -i` on a missing file just prints nothing. All exit with status 0.
+
+A command that fails (missing or truncated input, output that cannot be written...) prints a message to stderr and exits with a non-zero status. No command accepts one of its inputs as its output.
 
 ### `construct`
 
@@ -124,19 +117,14 @@ sskm query -l genome.sskm ACGTTGCATGCAAGGCTTACGGATCGATTACGG    # one sequence, a
 | `-o, --output` | stdout | Result file. |
 | `-t, --threads` | 8 | Threads for `-i`. The output does not depend on it. |
 
-**Reading the output.** Each line holds comma-separated `1` (present) and `0` (absent), one value per k-mer. A line is *not* a sequence: it covers a run of consecutive k-mers that share a minimizer. Lines follow the input order, but:
+**Reading the output.** One value per k-mer, `1` (present) or `0` (absent), in the order of the input. They are separated by commas and line breaks. A line is *not* a sequence: it covers a run of consecutive k-mers that share a minimizer, and there are no sequence names or boundaries.
 
-* there are no sequence names or boundaries;
-* **inside a line, the values may be in reverse order**, so a value cannot be traced back to a position.
-
-What you can rely on is the number of `1` and `0`, per line or in total:
+A sequence of length `L` gives `L - k + 1` values, the first one for the k-mer that starts at its first letter (none if it is shorter than `k`). To get one value per line:
 
 ```bash
-sskm query -l genome.sskm -i reads.fa |
-  tr ',' '\n' | awk '{n++; found+=$1} END {print found "/" n " k-mers found"}'
+sskm query -l genome.sskm -i reads.fa | tr ',' '\n' > values.txt
+awk '{found+=$1} END {print found "/" NR " k-mers found"}' values.txt
 ```
-
-For a result per sequence, query the sequences one at a time.
 
 ### `setop`
 
@@ -163,7 +151,6 @@ sskm setop -a A.sskm -b B.sskm --inter-out i.sskm --union-out u.sskm --diff-ba-o
 
 * `--op` and the combined-mode options (`--*-out`, `--sizes`) cannot be mixed. `--op` with a result list needs `-o`.
 * A result list is a normal list: you can query it or use it in another `setop`.
-* **Never write a result over one of the inputs** (`-o A.sskm`): the input is destroyed and the command fails.
 * `-t` sets the number of threads (default 8); results do not depend on it.
 * `--no-compact` stores one record per k-mer. The list is several times larger and it is not faster: you should not need it.
 
@@ -173,7 +160,17 @@ Lists can be copied between machines of the same byte order (x86-64 and ARM64 ar
 
 ## Using sklib from C++
 
-The library is made of the headers in `lib/include` and one source file. It cannot yet be added to another CMake project with `add_subdirectory` or `FetchContent`; compile it along with your program.
+With CMake, add sklib to your project as a subdirectory (a git submodule, for instance) and link to it. Your project needs Clang and the packages listed in [Install](#install).
+
+```cmake
+cmake_minimum_required(VERSION 3.22)
+project(demo LANGUAGES C CXX)
+add_subdirectory(sklib)
+add_executable(demo demo.cpp)
+target_link_libraries(demo PRIVATE sklib::sklib)
+```
+
+Compile your project with `-DCMAKE_BUILD_TYPE=Release`: most of sklib is templates, optimised or not with your own code.
 
 `demo.cpp`:
 
@@ -233,7 +230,7 @@ int main() {
 }
 ```
 
-Compile and run it from the repository root, after the build above (which fetches `kseqpp`), with the `a.fa` and `b.fa` of the first example:
+Without CMake, the library is the headers of `lib/include` and one source file. From the repository root, after the build above (which fetches `kseqpp`), with the `a.fa` and `b.fa` of the first example:
 
 ```bash
 clang++-18 -std=c++23 -O3 -march=native -DNDEBUG \
@@ -248,7 +245,7 @@ clang++-18 -std=c++23 -O3 -march=native -DNDEBUG \
 cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug \
       -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18
 cmake --build build-debug -j4
-./build-debug/tests/sklib-tests
+ctest --test-dir build-debug --output-on-failure                    # everything
 ./build-debug/tests/sklib-tests --gtest_filter='SetOperations.*'    # a subset
 ```
 
