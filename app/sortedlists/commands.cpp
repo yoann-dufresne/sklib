@@ -12,6 +12,7 @@
 #include <malloc.h> // mallopt(M_ARENA_MAX, ...) — cap per-thread arenas on the parallel build
 #endif
 
+#include <io/FileChecks.hpp>
 #include <io/Skmer.hpp>
 #include <io/Skmerator.hpp>
 #include <algorithms/VirtualSkmer.hpp>
@@ -226,6 +227,13 @@ int run_query(const QueryOptions& opts) {
     std::ofstream out_file;
     std::ostream* os = &std::cout;
     if (opts.output_file) {
+        try {
+            km::require_output_is_not_input(*opts.output_file,
+                                            {opts.list_file, opts.input_file.value_or("")});
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << std::endl;
+            return 1;
+        }
         out_file.open(*opts.output_file);
         if (!out_file) {
             std::cerr << "Error opening output file: " << *opts.output_file << std::endl;

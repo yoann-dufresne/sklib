@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include <io/FileChecks.hpp>
 #include <io/Skmer.hpp>
 #include <algorithms/Parallel.hpp>
 #include <algorithms/VirtualSkmer.hpp>
@@ -548,6 +549,7 @@ inline uint64_t materialize_setop(BucketedSkmerListReader<store>& A, BucketedSkm
                                   bool keep_inter, bool keep_only_a, bool keep_only_b,
                                   bool no_compact = false, unsigned nthreads = 8) {
     check_compatible(A, B);
+    km::require_output_is_not_input(out_path, {A.path(), B.path()});
     const uint64_t k {A.k()}, m {A.m()}, b {A.quotient_bits()}, nb {A.n_buckets()};
     const unsigned nthr {std::max(1u, nthreads)};
 
@@ -728,8 +730,8 @@ inline uint64_t materialize_setop(BucketedSkmerListReader<store>& A, BucketedSkm
 }
 
 // ---- public named operations (return the result k-mer count) ----
-// They write the result as a new list at `out`, which must not be the path of A or B (the input
-// would be destroyed). They and the *_size functions throw if k, m or the bucket layouts differ.
+// They write the result as a new list at `out`, and throw without touching any file if `out` is A or
+// B. They and the *_size functions throw if k, m or the bucket layouts differ.
 template<typename store>
 inline uint64_t intersection(BucketedSkmerListReader<store>& A, BucketedSkmerListReader<store>& B, const std::string& out, bool no_compact = false, unsigned nthreads = 8) {
     return materialize_setop<store>(A, B, out, /*inter*/ true, /*only_a*/ false, /*only_b*/ false, no_compact, nthreads);
@@ -958,6 +960,9 @@ inline MultiSetOpResult multi_setop(BucketedSkmerListReader<store>& A, BucketedS
         for (size_t j {i + 1}; j < nout; ++j)
             if (*specs[i].path == *specs[j].path)
                 throw std::runtime_error("set operation: two results target the same output path: " + *specs[i].path);
+    // Checked for every output before the first one is opened (and truncated).
+    for (const OutSpec& s : specs)
+        km::require_output_is_not_input(*s.path, {A.path(), B.path()});
 
     int ch_inter {-1}, ch_union {-1}, ch_ab {-1}, ch_ba {-1}, ch_sym {-1};
     for (size_t ci {0}; ci < nout; ++ci) {

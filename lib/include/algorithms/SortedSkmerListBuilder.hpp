@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include <io/FileChecks.hpp>
 #include <io/Skmer.hpp>
 #include <io/Skmerator.hpp>
 #include <algorithms/VirtualSkmer.hpp>
@@ -589,6 +590,8 @@ inline uint64_t quotient_bits_for(const SortedListBuildParams& params) {
 // each record on the bucketed path (must be 0 for the in-RAM path).
 template<typename gen, typename store = gen>
 void build_sorted_list(const SortedListBuildParams& params, uint64_t quotient_bits = 0) {
+    if (params.has_output_file)
+        km::require_output_is_not_input(params.output_path, {params.input_path});
     const bool can_bucket = !params.ascii && params.has_output_file;
     if (can_bucket)
         build_bucketed<gen, store>(params, quotient_bits);

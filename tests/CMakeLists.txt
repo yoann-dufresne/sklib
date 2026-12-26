@@ -26,6 +26,11 @@ add_test(
     COMMAND sklib-tests
 )
 
+add_test(
+    NAME sskm:cli
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/cli.sh $<TARGET_FILE:sskm>
+)
+
 # TODO: Why this is not working ?
 # set_property(
 #   TEST sklib:all
