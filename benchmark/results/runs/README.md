@@ -14,6 +14,8 @@ methodology), `RESULTS.md` (tables + analysis), and `data/*.csv` (raw measuremen
 
 ## Notes
 
+- [`ab_2026-12/`](ab_2026-12/RESULTS.md) is not a cross-tool campaign: it compares two versions of sklib
+  (a refactoring against `main`) on eight real pairs of 500 Mb.
 - `full_run_2026-06` is single-machine and **defers chm13** (3 GB needs the cluster). The
   in-progress Zeus campaign adds chm13 and re-measures sklib at the current release; when it lands
   it becomes a new `runs/<…>/` folder — fill in its row above and flip the statuses (the older run

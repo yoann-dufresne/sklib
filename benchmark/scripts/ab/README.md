@@ -65,18 +65,22 @@ One pass of the eight pairs at 1 and 4 threads, all k, takes about four hours (s
 genome: 30 to 40 minutes each, amplicon: under 10), three passes a night. The passes are appended
 and can be run pair by pair: under an agent limited to two hours, split the run.
 
-Larger pairs no longer fit, so their set operations would time the disk. Index growth from the
-500 Mb figures (upper bounds: repeated k-mers are stored once) for what is left for a bigger
-machine: the whole runs behind these pairs (3 to 5 Gb a list, 2 to 12 GB of index each, 32 GB of
-RAM), a whole HiFi cell (25 Gb, about 60 GB of index, 192 GB of RAM), the whole human genome
-(3.1 Gb, about 8 GB of index, 32 GB of RAM) and 30x human reads (90 Gb; 20 to 30 GB of index
-for some 6 to 10 billion distinct k-mers, 128 GB of RAM, 400 GB of temporary files).
+Larger pairs no longer fit, so their set operations would time the disk. They wait for a bigger
+machine:
+
+| Pair | Size of a list | Index of a list at k=31 | RAM wanted |
+|---|---|---|---|
+| HG002, HMP2 gut, Tara ocean reads of [`setop_reads_2026-10`](../../results/runs/setop_reads_2026-10/) | 13.5 to 15.8 Gb | 1.5 to 11.6 GB (measured there) | 64 GB |
+| whole runs behind the pairs above | 3 to 5 Gb (HiFi: 25 Gb) | not measured, about 3 to 15 GB | 32 to 64 GB |
+| human genome, hg38 and T2T-CHM13 | 3.1 Gb | about 8 GB (estimate) | 32 GB |
+| 30x human reads | 90 Gb | over 15 GB (estimate) | 128 GB, and about 400 GB of temporary disk |
 
 ## Reading the results
 
 A change of a few percent can come from where the compiler places the code, not from the code itself.
 To tell them apart, rebuild both versions with `-DCMAKE_CXX_FLAGS=-falign-functions=64`, then with
 `"-falign-functions=32 -falign-loops=32"`, and compare again: a real slowdown shows in all three
-builds, a placement effect does not. Example from December 2026, 3 datasets: a rewritten
+builds, a placement effect does not. Comparing the instructions run (`valgrind --tool=callgrind`)
+settles it: placement does not change them. Example from December 2026, 3 datasets: a rewritten
 `merge_LList_column` cost 1 to 2 % at k=63 in every build (real), while k=15 queries were 3 % slower
 in the default build only (placement).

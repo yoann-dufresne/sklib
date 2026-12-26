@@ -1,0 +1,8 @@
+main genome 31 intersection-t4 16.7351 50976
+red genome 31 intersection-t4 16.757 51212
+red genome 31 intersection-t4 16.7571 49064
+main genome 31 intersection-t4 16.1199 51076
+main genome 31 intersection-t4 16.357 51308
+red genome 31 intersection-t4 16.5649 51000
+red genome 31 intersection-t4 16.4288 49556
+main genome 31 intersection-t4 16.5587 49664
