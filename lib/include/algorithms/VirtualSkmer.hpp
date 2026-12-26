@@ -211,20 +211,12 @@ inline uint64_t get_new_priority_value(
     return old_position;
 }
 
+// Write one line of comma-separated 0/1 per non-empty result, in the order of the flags.
 inline void print_query_results(const std::vector<std::vector<uint8_t>> & result_vector, std::ostream & os = std::cout){
-    std::cerr << "PRINTING RESULT" << std::endl;
-    if(result_vector.size() == 0){
-        std::cout << "EMPTY RESULT VECTOR!" << std::endl;
-        return;
-    }
-    for (const std::vector<uint8_t> & skmer_result: result_vector){
-        if (skmer_result.size() == 0) continue;
-        os << (bool)skmer_result[0];
-        for (size_t i {1}; i < skmer_result.size(); i++){
-            os << "," << (bool)skmer_result[i];
-        }
-        os << std::endl;
-    }
+    std::string text;
+    for (const std::vector<uint8_t> & skmer_result: result_vector)
+        append_result(text, skmer_result);
+    os << text;
 }
 
 }

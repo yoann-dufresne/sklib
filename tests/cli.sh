@@ -78,6 +78,17 @@ expect 0 query -l A ${A}N$A
 [ "$(tr -d ',\n' <out)" = "$(printf '%021d%021d%021d' 0 0 0 | sed -E 's/^0{21}(0{21})0{21}$/111111111111111111111\1111111111111111111111/')" ] \
     || bad "query across N: $(tr '\n' ' ' <out)"
 
+# ---- a query writes its result and nothing else ----
+expect 0 query -l A $A -o result
+[ -s out ] || [ -s err ] && bad "query -o writes to the terminal: $(cat out err)"
+[ "$(tr -d ',\n' <result)" = 111111111111111111111 ] || bad "query -o: unexpected result"
+expect 0 query -l A $A; [ -s err ] && bad "query writes to stderr: $(cat err)"
+expect 1 query -l A ACGT -o result                    # shorter than k
+[ -s out ] && bad "a query shorter than k writes to stdout"
+[ -s result ] || bad "a query shorter than k erased its output"
+printf '>short\nACGT\n' >short.fa
+expect 0 query -l A -i short.fa; [ -s out ] || [ -s err ] && bad "short records are not ignored"
+
 # ---- end ----
 [ $failures = 0 ] && echo "all command line checks passed"
 exit $((failures > 0))

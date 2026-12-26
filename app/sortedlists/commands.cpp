@@ -227,6 +227,9 @@ int run_query(const QueryOptions& opts) {
     std::ofstream out_file;
     std::ostream* os = &std::cout;
     try { // before the output is opened, which truncates it
+        if (opts.sequence && opts.sequence->size() < hdr.k)
+            throw std::runtime_error("the query sequence is shorter than k: " + std::to_string(opts.sequence->size())
+                                     + " letters, k = " + std::to_string(hdr.k));
         if (opts.input_file)
             km::SequenceReader::check_readable(*opts.input_file);
         if (opts.output_file)
@@ -280,9 +283,6 @@ int run_query(const QueryOptions& opts) {
                             const uint64_t bid {reader.route_minimizer(manip.minimizer(s))};
                             reader.query_into(bid, km::truncate_skmer<gen, store>(k, m, b, s), flags);
                         }, text);
-                    std::cerr << "PRINTING RESULT" << std::endl;
-                    if (text.empty())
-                        std::cout << "EMPTY RESULT VECTOR!" << std::endl;
                     *os << text;
                 }
             });
