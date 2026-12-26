@@ -1,17 +1,19 @@
 cmake_policy(SET CMP0077 NEW)
 
-set(THIRD_DIR ${CMAKE_SOURCE_DIR}/thirdparty)
+set(THIRD_DIR ${PROJECT_SOURCE_DIR}/thirdparty)
 
-set(EXT_INSTALL_DIR ${CMAKE_BINARY_DIR}/ext-install)
+set(EXT_INSTALL_DIR ${PROJECT_BINARY_DIR}/ext-install)
 
 include(FetchContent)
-set(FETCHCONTENT_BASE_DIR "${CMAKE_BINARY_DIR}/ext-src")
+set(FETCHCONTENT_BASE_DIR "${PROJECT_BINARY_DIR}/ext-src")
 
-FetchContent_Declare(
-  cli11
-  URL https://github.com/CLIUtils/CLI11/archive/refs/tags/v2.6.2.tar.gz
-)
-FetchContent_MakeAvailable(cli11)
+if (WITH_APP)
+  FetchContent_Declare(
+    cli11
+    URL https://github.com/CLIUtils/CLI11/archive/refs/tags/v2.6.2.tar.gz
+  )
+  FetchContent_MakeAvailable(cli11)
+endif()
 
 include(GNUInstallDirs)
 

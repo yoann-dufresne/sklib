@@ -7,14 +7,22 @@ set(PROJECT_DESCRIPTION "Sorted k-mer library — compact sort and query of k-me
 
 cmake_policy(SET CMP0135 NEW)
 
+# When sklib is a part of another project (add_subdirectory, FetchContent), only the library is built
+# by default, and the build type is left to that project.
+if (CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  set(SKLIB_TOP_LEVEL ON)
+else()
+  set(SKLIB_TOP_LEVEL OFF)
+endif()
+
 option(PORTABLE_BUILD "Generic x86_64 build" OFF)
-option(WITH_APP "Compile CLI applications" ON)
-option(WITH_TESTS "Compile tests" ON)
+option(WITH_APP "Compile CLI applications" ${SKLIB_TOP_LEVEL})
+option(WITH_TESTS "Compile tests" ${SKLIB_TOP_LEVEL})
 option(STATIC_BUILD "Static build" OFF)
 option(WITH_UNION_BENCH "Compile the set_union mono-thread benchmark harness" OFF)
 
 # Optimized by default (multi-configuration generators choose the type at build time).
-if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+if (SKLIB_TOP_LEVEL AND NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type: Release, Debug, Profile or Coverage" FORCE)
 endif()
 
@@ -49,7 +57,10 @@ endif()
 # (chr21/celegans, k31), byte-identical output across all widths (k21/k31/k63).
 include(CheckIPOSupported)
 check_ipo_supported(RESULT ipo_supported OUTPUT ipo_error LANGUAGES CXX)
-if(ipo_supported)
+if(NOT SKLIB_TOP_LEVEL)
+  # libsk.a would hold LTO bitcode, that a project linked without LTO cannot read.
+  set(ipo_supported OFF)
+elseif(ipo_supported)
   message(STATUS "sklib: IPO/LTO available — enabled for Release targets")
 else()
   message(STATUS "sklib: IPO/LTO not supported by toolchain: ${ipo_error}")
@@ -93,7 +104,9 @@ target_link_libraries(asan_flags INTERFACE
 
 # add_subdirectory(thirdparty)
 add_subdirectory(lib)
-add_subdirectory(app)
+if (WITH_APP)
+  add_subdirectory(app)
+endif()
 # add_subdirectory(benchmark)
 add_subdirectory(thirdparty)
 

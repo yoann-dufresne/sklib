@@ -1,4 +1,4 @@
-configure_file("${CMAKE_SOURCE_DIR}/lib/config.hpp.in" "${CMAKE_BINARY_DIR}/include/sklib/config.hpp")
+configure_file("${PROJECT_SOURCE_DIR}/lib/config.hpp.in" "${PROJECT_BINARY_DIR}/include/sklib/config.hpp")
 
 set(SKLIB_LIB "sklib")
 # if (NOT APPLE)
@@ -14,7 +14,7 @@ target_compile_definitions(${SKLIB_LIB} PUBLIC SKLIB_PUBLIC)
 
 add_library(${SKLIB_LIB}::${SKLIB_LIB} ALIAS ${SKLIB_LIB})
 
-target_compile_features(${SKLIB_LIB} PUBLIC cxx_std_20)
+target_compile_features(${SKLIB_LIB} PUBLIC cxx_std_23)
 
 target_link_libraries(${SKLIB_LIB} PUBLIC
   $<BUILD_INTERFACE:build_type_flags>
@@ -23,14 +23,14 @@ target_link_libraries(${SKLIB_LIB} PUBLIC
 )
 
 target_include_directories(${SKLIB_LIB} PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/lib/include>
-  $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/include>
+  $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 set_target_properties(${SKLIB_LIB} PROPERTIES
-  SOVERSION ${CMAKE_PROJECT_VERSION_MAJOR}
-  VERSION ${CMAKE_PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}
+  VERSION ${PROJECT_VERSION}
 )
 
 # LTO (Release only): emit ColinearChaining.cpp as LTO bitcode so colinear_chaining (called per
