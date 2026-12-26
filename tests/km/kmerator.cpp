@@ -25,3 +25,14 @@ TEST(Kmerator, init)
  
     EXPECT_EQ(nb_kmer, 24);
 }
+
+TEST(Kmerator, SkipAmbiguousWindows)
+{
+    const std::string path {test_data("kmerator-ambiguous.fa")};
+    km::KmerManipulator<uint64_t> manip {5};
+    km::FileKmerator<uint64_t> kmers {path, manip};
+    size_t count {0};
+    for ([[maybe_unused]] auto kmer : kmers)
+        ++count;
+    EXPECT_EQ(count, 4u);
+}

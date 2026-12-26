@@ -5,6 +5,7 @@
 
 #include <io/Kmer.hpp>
 #include <io/SequenceReader.hpp>
+#include <io/NucleotideRuns.hpp>
 
 
 #ifndef KMERATOR_H
@@ -38,53 +39,34 @@ public:
             : m_rator(kmerator), m_manip(kmerator.m_manip), m_ptr(std::move(stream_ptr))
             , m_remaining_kmers(0), m_seq_idx(0)
         {
-            if (m_ptr == nullptr)
-                return;
-
-            this->init_record();
-
-            const kuint nucl {(m_record.seq[m_seq_idx] >> 1) & 0b11U};
-            m_rator.m_current_kmer = m_manip.add_nucleotide(nucl);
-
-            m_remaining_kmers -= 1;
-            m_seq_idx += 1;
+            ++(*this);
         }
         // Construct a new file stream from the filename
         Iterator(FileKmerator& kmerator)
             : Iterator ( kmerator, std::make_unique<km::SequenceReader>(kmerator.m_filename) )
         {}
 
-        void init_record()
+        bool init_run()
         {
-            do
+            while (true)
             {
-                if (m_ptr->next(m_record))
+                const auto run = km::next_nucleotide_run(m_record.seq, m_seq_idx, m_manip.k);
+                if (run.begin != run.end)
                 {
-                    // If sequence is too short, skip it
-                    if (m_record.seq.length() < m_rator.m_manip.k) {
-                        continue;
-                    }
-
-                    // Init the first kmer
                     m_manip.init_kmer();
-                    for (m_seq_idx = 0 ; m_seq_idx<m_manip.k-1 ; m_seq_idx++)
-                    {
-                        // Nucl encoding. TODO: Move encoding to dedicated classes
-                        const kuint nucl {(m_record.seq[m_seq_idx] >> 1) & 0b11U};
-                        m_manip.add_nucleotide(nucl);
-                    }
-
-                    m_remaining_kmers = m_record.seq.length() - m_manip.k + 1;
-
+                    m_seq_idx = run.begin;
+                    for (; m_seq_idx < run.begin + m_manip.k - 1; ++m_seq_idx)
+                        m_manip.add_nucleotide((m_record.seq[m_seq_idx] >> 1) & 0b11U);
+                    m_remaining_kmers = run.end - m_seq_idx;
+                    return true;
                 }
-                else
+                if (!m_ptr->next(m_record))
                 {
-                    // No more sequence to read from the file
-                    m_ptr = nullptr;
-                    return;
+                    m_ptr.reset();
+                    return false;
                 }
+                m_seq_idx = 0;
             }
-            while (m_record.seq.length() < m_manip.k);
         }
 
         friend class FileKmerator;
@@ -102,11 +84,8 @@ public:
             if (m_ptr == nullptr)
                 return *this;
 
-            // Go to next sequence
-            if (m_remaining_kmers == 0)
-            {
-                this->init_record();
-            }
+            if (m_remaining_kmers == 0 && !init_run())
+                return *this;
 
             // Get the next kmer
             const kuint nucl {(m_record.seq[m_seq_idx] >> 1) & 0b11U};
