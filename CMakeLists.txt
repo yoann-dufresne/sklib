@@ -13,8 +13,9 @@ option(WITH_TESTS "Compile tests" ON)
 option(STATIC_BUILD "Static build" OFF)
 option(WITH_UNION_BENCH "Compile the set_union mono-thread benchmark harness" OFF)
 
-if (NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE="Release")
+# Optimized by default (multi-configuration generators choose the type at build time).
+if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type: Release, Debug, Profile or Coverage" FORCE)
 endif()
 
 set(CMAKE_CXX_STANDARD 23)
