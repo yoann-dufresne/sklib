@@ -44,6 +44,7 @@
 #include <vector>
 
 #include <kseq++/seqio.hpp>
+#include <io/NucleotideRuns.hpp>
 #include <io/SequenceReader.hpp>
 #include <io/Skmer.hpp>
 #include <io/Skmerator.hpp>
@@ -109,7 +110,9 @@ void parallel_build_phase1(const std::string& input_path,
     const int64_t margin {static_cast<int64_t>(4 * (2 * k - m))};
     const int64_t target_chunk {int64_t{1} << 20};   // ~1 Mbp cores: good load balance, ~0.02% overhead
 
-    struct WorkItem { std::shared_ptr<const std::string> seq; int64_t a, b; };
+    // [lo, hi) is a maximal run of nucleotides of *seq (k-mers never span N or any other character),
+    // and [a, b) the core of it this item claims.
+    struct WorkItem { std::shared_ptr<const std::string> seq; int64_t lo, hi, a, b; };
 
     std::mutex mtx;
     std::condition_variable cv_item;   // a chunk (or end-of-input) is available to consume
@@ -149,9 +152,8 @@ void parallel_build_phase1(const std::string& input_path,
                 }
                 cv_space.notify_one();
 
-                const int64_t L {static_cast<int64_t>(item.seq->size())};
-                const int64_t slice_start {std::max<int64_t>(0, item.a - margin)};
-                const int64_t slice_end   {std::min<int64_t>(L, item.b + margin)};
+                const int64_t slice_start {std::max<int64_t>(item.lo, item.a - margin)};
+                const int64_t slice_end   {std::min<int64_t>(item.hi, item.b + margin)};
                 slice.assign(*item.seq, static_cast<size_t>(slice_start),
                              static_cast<size_t>(slice_end - slice_start));
                 it.reset();   // re-prime over the new slice contents, reusing the ring buffers
@@ -162,10 +164,10 @@ void parallel_build_phase1(const std::string& input_path,
                 bool have_prev {false};
                 for (; !it.consumed(); ++it) {
                     const int64_t orig {slice_start + it.yielded_position()};
-                    // [a,b) tiling on the creation index. The last chunk (b==L) also claims the
+                    // [a,b) tiling on the creation index. The last chunk (b==hi) also claims the
                     // end-of-sequence super-k-mers, whose creation index lands in the empty-nucleotide
-                    // flush *past* L (so an upper bound of L would drop them — a real k-mer loss).
-                    if (orig < item.a || (item.b != L && orig >= item.b)) continue; // another chunk / warm-up
+                    // flush *past* hi (so an upper bound of hi would drop them — a real k-mer loss).
+                    if (orig < item.a || (item.b != item.hi && orig >= item.b)) continue; // another chunk / warm-up
                     const km::Skmer<gen> sk {*it};
                     if (have_prev && sk == prev) continue;          // B(2), on the emitted stream
                     const gen mini = manip.minimizer(sk);
@@ -196,16 +198,20 @@ void parallel_build_phase1(const std::string& input_path,
         km::SequenceReader reader(input_path);
         klibpp::KSeq rec;
         while (reader.next(rec)) {
-            if (rec.seq.length() < k) continue;                    // matches FileSkmerator::init_record
+            km::NucleotideRun run {km::next_nucleotide_run(rec.seq, 0, k)};
+            if (run.begin == run.end) continue;                    // no k-mer
             auto seq = std::make_shared<const std::string>(rec.seq);
-            const int64_t L {static_cast<int64_t>(seq->size())};
-            for (int64_t a {0}; a < L; a += target_chunk) {
-                const int64_t b {std::min<int64_t>(L, a + target_chunk)};
-                std::unique_lock<std::mutex> lk(mtx);
-                cv_space.wait(lk, [&]{ return queue.size() < max_items || first_err; });
+            for (; run.begin != run.end; run = km::next_nucleotide_run(*seq, run.end, k)) {
+                const int64_t lo {static_cast<int64_t>(run.begin)}, hi {static_cast<int64_t>(run.end)};
+                for (int64_t a {lo}; a < hi; a += target_chunk) {
+                    const int64_t b {std::min<int64_t>(hi, a + target_chunk)};
+                    std::unique_lock<std::mutex> lk(mtx);
+                    cv_space.wait(lk, [&]{ return queue.size() < max_items || first_err; });
+                    if (first_err) break;
+                    queue.push_back(WorkItem{seq, lo, hi, a, b});
+                    cv_item.notify_one();
+                }
                 if (first_err) break;
-                queue.push_back(WorkItem{seq, a, b});
-                cv_item.notify_one();
             }
             if (first_err) break;
         }

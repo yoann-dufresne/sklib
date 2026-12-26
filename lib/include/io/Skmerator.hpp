@@ -5,6 +5,7 @@
 #include <bit>
 #include <kseq++/seqio.hpp>
 
+#include <io/NucleotideRuns.hpp>
 #include <io/SequenceReader.hpp>
 #include <io/Skmer.hpp>
 
@@ -25,6 +26,10 @@ class FileSkmerator;
 
 // ----------------------- SEQ ITERATOR ---------------------------
 
+// Super-k-mers of one sequence, which must hold nucleotides only (see is_nucleotide): any other
+// character would be encoded as one of the four bases. FileSkmerator and SequenceQuerier cut the
+// sequences accordingly.
+//
 // TrackPos (default false): when true, the iterator records the absolute sequence index at which
 // each yielded super-k-mer's buffer slot was created and exposes it via yielded_position(). This is
 // used by the parallel-construction intra-sequence chunking (ParallelConstruct.hpp) to emit each
@@ -787,7 +792,8 @@ public:
 // ----------------------- FILE ITERATOR ---------------------------
 
 
-// Super-k-mers of a FASTA/FASTQ file. begin() throws std::runtime_error if the file cannot be opened,
+// Super-k-mers of a FASTA/FASTQ file. K-mers holding a character that is not a nucleotide (see
+// is_nucleotide) are left out. begin() throws std::runtime_error if the file cannot be opened,
 // and the iteration throws if it is truncated or corrupted.
 template <typename kuint>
 class FileSkmerator
@@ -817,6 +823,8 @@ public:
         FileSkmerator<kuint>& m_rator;
         std::unique_ptr<km::SequenceReader> m_ptr;
         klibpp::KSeq m_record;
+        size_t m_run_end {0};  // end of the current run in m_record.seq
+        std::string m_run;     // the current run of nucleotides
         // skmer sequence enumerator
         SeqSkmerator<kuint> m_seq_rator;
         typename SeqSkmerator<kuint>::Iterator m_skmer_iterator;
@@ -825,15 +833,15 @@ public:
         // Construct an iterator without control on the file stream
         Iterator(FileSkmerator<kuint>& skmerator, std::unique_ptr<km::SequenceReader> stream_ptr)
             : m_rator(skmerator), m_ptr(std::move(stream_ptr))
-            // Bind the per-sequence enumerator to m_record.seq once. kseq reuses that string
-            // object across records (only its contents change), so the binding stays valid and we
-            // can re-prime the iterator in place per record instead of rebuilding it.
-            , m_seq_rator(skmerator.m_manip, m_record.seq), m_skmer_iterator(m_seq_rator.begin())
+            // Bind the per-sequence enumerator to m_run once: only its contents change, so the
+            // binding stays valid and we can re-prime the iterator in place per run instead of
+            // rebuilding it.
+            , m_seq_rator(skmerator.m_manip, m_run), m_skmer_iterator(m_seq_rator.begin())
         {
             if (m_ptr == nullptr)
                 return;
 
-            this->init_record();
+            this->next_run();
         }
 
         // Construct a new file stream from the filename
@@ -841,22 +849,24 @@ public:
             : Iterator ( skmerator, std::make_unique<km::SequenceReader>(skmerator.m_filename) )
         {}
 
-        void init_record()
+        // Prime the iterator on the next run of at least k nucleotides, in the current record or in the
+        // following ones. Other characters (N...) cut the sequence: no k-mer spans them.
+        void next_run()
         {
-            do
+            for (;;)
             {
-                if (m_ptr->next(m_record))
+                const NucleotideRun run {next_nucleotide_run(m_record.seq, m_run_end, m_rator.m_manip.k)};
+                m_run_end = run.end;
+                if (run.begin != run.end)
                 {
-                    // If sequence is too short, skip it
-                    if (m_record.seq.length() < m_rator.m_manip.k) {
-                        continue;
-                    }
-
                     // Re-prime the (already-bound) per-sequence iterator in place over the new
-                    // m_record.seq contents -- reuses the skmer buffers, no reallocation.
+                    // contents of m_run -- reuses the skmer buffers, no reallocation.
+                    m_run.assign(m_record.seq, run.begin, run.end - run.begin);
                     m_skmer_iterator.reset();
-
+                    if (!m_skmer_iterator.consumed()) return;
                 }
+                else if (m_ptr->next(m_record))
+                    m_run_end = 0;
                 else
                 {
                     // No more sequence to read from the file
@@ -864,7 +874,6 @@ public:
                     return;
                 }
             }
-            while (m_skmer_iterator.consumed());
         }
 
         friend class FileSkmerator;
@@ -887,10 +896,10 @@ public:
             if (m_ptr == nullptr)
                 return *this;
 
-            // Go to next sequence
+            // Go to the next run
             if (m_skmer_iterator.consumed())
             {
-                this->init_record();
+                this->next_run();
 
                 // reached the end of the file while looking for the next sequence
                 if (m_ptr == nullptr)

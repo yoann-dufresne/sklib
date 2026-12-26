@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <fstream>
 #include <algorithm>
+#include <cctype>
 #include <random>
 #include <set>
 #include <sstream>
@@ -89,18 +90,35 @@ inline std::string canonical(const std::string& kmer) {
     return std::min(kmer, rc);
 }
 
+// Upper case, U read as T.
+inline std::string normalized(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (c == 'U') c = 'T';
+    }
+    return s;
+}
+
+inline bool acgt_only(const std::string& s) { return s.find_first_not_of("ACGT") == std::string::npos; }
+
+// The k-mers holding any other letter do not exist.
 inline std::set<std::string> kmer_set(const std::vector<std::string>& seqs, uint64_t k) {
     std::set<std::string> out;
     for (const std::string& s : seqs)
-        for (uint64_t i {0}; i + k <= s.size(); ++i) out.insert(canonical(s.substr(i, k)));
+        for (uint64_t i {0}; i + k <= s.size(); ++i) {
+            const std::string kmer {normalized(s.substr(i, k))};
+            if (acgt_only(kmer)) out.insert(canonical(kmer));
+        }
     return out;
 }
 
 // One '0'/'1' per k-mer of `seq`, in order.
 inline std::string expected_flags(const std::set<std::string>& kmers, const std::string& seq, uint64_t k) {
     std::string out;
-    for (uint64_t i {0}; i + k <= seq.size(); ++i)
-        out += kmers.count(canonical(seq.substr(i, k))) ? '1' : '0';
+    for (uint64_t i {0}; i + k <= seq.size(); ++i) {
+        const std::string kmer {normalized(seq.substr(i, k))};
+        out += acgt_only(kmer) && kmers.count(canonical(kmer)) ? '1' : '0';
+    }
     return out;
 }
 

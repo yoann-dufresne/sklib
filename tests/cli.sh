@@ -70,6 +70,14 @@ same A P "construct from stdin differs"
 same A P "construct from a pipe differs"
 : >empty.fa; expect 0 construct -k 21 -m 11 -f empty.fa -o E; expect 0 query -l A -i empty.fa
 
+# ---- a k-mer holding N does not exist ----
+printf '>n\n%sN%s\n' $A $B >n.fa; printf '>a\n%s\n>b\n%s\n' $A $B >ab.fa
+expect 0 construct -k 21 -m 11 -f n.fa -o N; expect 0 construct -k 21 -m 11 -f ab.fa -o AB
+same N AB "a sequence with N differs from its two halves"
+expect 0 query -l A ${A}N$A
+[ "$(tr -d ',\n' <out)" = "$(printf '%021d%021d%021d' 0 0 0 | sed -E 's/^0{21}(0{21})0{21}$/111111111111111111111\1111111111111111111111/')" ] \
+    || bad "query across N: $(tr '\n' ' ' <out)"
+
 # ---- end ----
 [ $failures = 0 ] && echo "all command line checks passed"
 exit $((failures > 0))

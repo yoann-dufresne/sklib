@@ -6,7 +6,8 @@
 // Output format, the same for both: one line per query super-k-mer (a run of consecutive k-mers
 // sharing a minimizer), holding one comma-separated 0/1 per k-mer. Lines follow the input order and
 // carry no sequence name or boundary. Within a line the values follow the input too, so the values of
-// a sequence of length L, read in order, are those of its L - k + 1 consecutive k-mers.
+// a sequence of length L, read in order, are those of its L - k + 1 consecutive k-mers. K-mers holding
+// a character that is not a nucleotide (N...) are absent: they give 0s, on lines of their own.
 //
 // parallel_query() (std-library only): the calling thread slices the input into work items (runs of
 // whole records, or chunks of a long one); n_threads workers parse and query them against a shared
@@ -29,9 +30,11 @@
 #include <utility>
 
 #include <kseq++/seqio.hpp>
+#include <io/NucleotideRuns.hpp>
 #include <io/SequenceReader.hpp>
 #include <io/Skmer.hpp>
 #include <io/Skmerator.hpp>
+#include <algorithms/SequenceQuery.hpp>
 #include <algorithms/VirtualSkmer.hpp>
 
 #ifndef SKLIB_QUERY_BUCKET_SORT
@@ -188,17 +191,18 @@ private:
 // (measured: -t4 2.7x, and -t6 SLOWER than -t4).
 //
 // Now a reader thread only slices the input into work items and every worker does parse + query for
-// its own item. Two item shapes, both of which reproduce the sequential super-k-mer stream exactly:
+// its own item. An item is a list of parts, in input order; a part is either the zeros of consecutive
+// k-mers that hold another character than a nucleotide, or (a piece of) one maximal run of nucleotides
+// of a record. The latter has two shapes, both of which reproduce the sequential super-k-mer stream exactly:
 //
-//   * a run of WHOLE records (the common case — reads are far shorter than the chunk target). Each
-//     record is enumerated in full, exactly as FileSkmerator does, so there is no seam to reason
-//     about at all.
-//   * one [a,b) sub-range of a record longer than the chunk target. The worker enumerates
+//   * a WHOLE run (the common case — reads are far shorter than the chunk target). It is enumerated
+//     in full, exactly as SequenceQuerier does, so there is no seam to reason about at all.
+//   * one [a,b) sub-range of a run longer than the chunk target. The worker enumerates
 //     [a-margin, b+margin] and keeps the super-k-mers whose CREATION index falls in [a,b) — the same
 //     tiling ParallelConstruct uses, with the same margin of 4*(2k-m) (a super-k-mer spans <= 2k-m
 //     and the iterator warm-up is ~2k-m). The creation index is the same original-sequence position
 //     whichever chunk computes it, so each super-k-mer is claimed by exactly one chunk. The last
-//     chunk (b == L) also claims the end-of-sequence flush, whose creation index runs past L.
+//     chunk (b == hi) also claims the end-of-run flush, whose creation index runs past hi.
 //
 // The iterator yields by increasing creation index and carries one creation index across the split
 // pieces of an ambiguous super-k-mer, so within an item the order is the sequential order and the
@@ -223,12 +227,17 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
     }
     const int64_t margin {static_cast<int64_t>(4 * (2 * k - m))};
 
+    struct Part {
+        uint64_t absent {0};                     // zeros to write, when seq is null
+        std::shared_ptr<const std::string> seq;
+        int64_t lo {0}, hi {0};                  // the run of nucleotides [lo, hi) of *seq
+        int64_t a {0}, b {0};                    // the core claimed; the whole run if [a, b) == [lo, hi)
+    };
     struct WorkItem {
-        std::vector<std::shared_ptr<const std::string>> whole;  // enumerated in full, in order
-        std::shared_ptr<const std::string> big;                 // non-null => sub-range [a,b) of *big
-        int64_t a {0}, b {0};
+        std::vector<Part> parts;
         uint64_t idx {0};
     };
+    const uint64_t per_line {util::max_line_values(k, m)};
 
     std::mutex mtx;
     std::condition_variable cv_item, cv_space;
@@ -242,10 +251,9 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
     auto worker = [&]() {
         try {
             km::SkmerManipulator<gen> manip{k, m};
-            std::string buf_whole, buf_big;
-            km::SeqSkmerator<gen, false> rator_whole{manip, buf_whole};
+            util::SequenceQuerier<gen> querier{manip};
+            std::string buf_big;
             km::SeqSkmerator<gen, true>  rator_big{manip, buf_big};
-            auto it_whole = rator_whole.begin();
             auto it_big = rator_big.begin();
             std::vector<uint8_t> res;     // reused presence buffer
             std::string text;             // reused per-item output
@@ -263,29 +271,29 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
                 cv_space.notify_one();
 
                 text.clear();
-                auto run_one = [&](const km::Skmer<gen>& sk, const bool forward) {
+                const auto search = [&](const km::Skmer<gen>& sk, std::vector<uint8_t>& flags) {
                     const uint64_t bid {reader.route_minimizer(manip.minimizer(sk))};
-                    const km::Skmer<store> trunc {km::truncate_skmer<gen, store>(k, m, b, sk)};
-                    reader.query_into(bid, trunc, res);
-                    util::append_result(text, res, forward);
+                    reader.query_into(bid, km::truncate_skmer<gen, store>(k, m, b, sk), flags);
                 };
 
-                for (const std::shared_ptr<const std::string>& rec : item.whole) {
-                    if (rec->length() < k) continue;      // matches FileSkmerator::init_record
-                    buf_whole.assign(*rec);
-                    it_whole.reset();
-                    for (; !it_whole.consumed(); ++it_whole) run_one(*it_whole, it_whole.is_forward());
-                }
-                if (item.big) {
-                    const int64_t L {static_cast<int64_t>(item.big->size())};
-                    const int64_t s0 {std::max<int64_t>(0, item.a - margin)};
-                    const int64_t s1 {std::min<int64_t>(L, item.b + margin)};
-                    buf_big.assign(*item.big, static_cast<size_t>(s0), static_cast<size_t>(s1 - s0));
-                    it_big.reset();
-                    for (; !it_big.consumed(); ++it_big) {
+                for (const Part& part : item.parts) {
+                    if (!part.seq) {
+                        util::append_absent(text, part.absent, per_line);
+                        continue;
+                    }
+                    if (part.a == part.lo && part.b == part.hi) {
+                        querier.query_run(*part.seq, static_cast<size_t>(part.lo),
+                                          static_cast<size_t>(part.hi), search, text);
+                        continue;
+                    }
+                    const int64_t s0 {std::max<int64_t>(part.lo, part.a - margin)};
+                    const int64_t s1 {std::min<int64_t>(part.hi, part.b + margin)};
+                    buf_big.assign(*part.seq, static_cast<size_t>(s0), static_cast<size_t>(s1 - s0));
+                    for (it_big.reset(); !it_big.consumed(); ++it_big) {
                         const int64_t orig {s0 + it_big.yielded_position()};
-                        if (orig < item.a || (item.b != L && orig >= item.b)) continue;
-                        run_one(*it_big, it_big.is_forward());
+                        if (orig < part.a || (part.b != part.hi && orig >= part.b)) continue;
+                        search(*it_big, res);
+                        util::append_result(text, res, it_big.is_forward());
                     }
                 }
                 sink.put(item.idx, std::move(text));
@@ -320,29 +328,48 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
         km::SequenceReader input(filename);
         klibpp::KSeq rec;
         WorkItem acc;
-        int64_t acc_bp {0};
+        int64_t acc_cost {0};                    // bases, plus zeros
+        auto flush = [&]() {
+            if (acc.parts.empty()) return;
+            emit(std::move(acc));
+            acc = WorkItem{};
+            acc_cost = 0;
+        };
+        auto add = [&](Part&& part, int64_t cost) {
+            acc.parts.push_back(std::move(part));
+            acc_cost += cost;
+            if (acc_cost >= target_chunk) flush();
+        };
+        // Zeros alone, cut (between two lines) so that a long stretch of N does not fill the memory.
+        const uint64_t max_absent {per_line * std::max<uint64_t>(1, static_cast<uint64_t>(target_chunk) / per_line)};
+        auto add_absent = [&](uint64_t count) {
+            while (count > 0) {
+                Part part;
+                part.absent = std::min(count, max_absent);
+                count -= part.absent;
+                const int64_t cost {static_cast<int64_t>(part.absent)};
+                add(std::move(part), cost);
+            }
+        };
         while (input.next(rec)) {
-            if (rec.seq.length() < k) continue;             // matches FileSkmerator::init_record
+            if (rec.seq.length() < k) continue;             // no k-mer
             auto seq = std::make_shared<const std::string>(rec.seq);
-            const int64_t L {static_cast<int64_t>(seq->size())};
-            if (L <= target_chunk) {
-                acc.whole.push_back(seq);
-                acc_bp += L;
-                if (acc_bp >= target_chunk) { emit(std::move(acc)); acc = WorkItem{}; acc_bp = 0; }
-            } else {
-                if (!acc.whole.empty()) { emit(std::move(acc)); acc = WorkItem{}; acc_bp = 0; }
-                for (int64_t a {0}; a < L; a += target_chunk) {
-                    WorkItem wi;
-                    wi.big = seq;
-                    wi.a = a;
-                    wi.b = std::min<int64_t>(L, a + target_chunk);
-                    emit(std::move(wi));
-                    if (first_err) break;
+            const size_t n_kmers {seq->size() - k + 1};
+            size_t next {0};                                // first k-mer not handed out yet
+            while (next < n_kmers) {
+                const km::NucleotideRun run {km::next_nucleotide_run(*seq, next ? next + k - 1 : 0, k)};
+                add_absent(std::min(run.begin, n_kmers) - next);
+                if (run.begin == run.end) break;
+                const int64_t lo {static_cast<int64_t>(run.begin)}, hi {static_cast<int64_t>(run.end)};
+                for (int64_t a {lo}; a < hi; a += target_chunk) {
+                    const int64_t end {std::min<int64_t>(hi, a + target_chunk)};
+                    add(Part{0, seq, lo, hi, a, end}, end - a);
                 }
+                next = run.end - k + 1;
             }
             if (first_err) break;
         }
-        if (!acc.whole.empty()) emit(std::move(acc));
+        flush();
     } catch (...) {
         reader_err = std::current_exception();
     }
