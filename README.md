@@ -79,8 +79,8 @@ B	13
 ### Input files
 
 * FASTA or FASTQ, plain or gzip-compressed, any number of records.
-* `A`, `C`, `G`, `T`, upper or lower case; `U` is read as `T`. A k-mer that contains any other character (`N`, IUPAC codes, gaps) is not a k-mer: `construct` leaves it out, `query` reports it as absent.
-* Sequences shorter than `k` are ignored.
+* `A`, `C`, `G`, `T`, upper or lower case; `U` is read as `T`. For any window containing another character (such as `N`, `R` or a gap), `construct` skips the window and `query` reports `0`. Rebuild lists made with older versions if the input contained such characters.
+* Records shorter than `k` are skipped in files. A sequence passed directly to `query` must be at least `k` characters long.
 
 A command that fails (missing or truncated input, output that cannot be written...) prints a message to stderr and exits with a non-zero status. No command accepts one of its inputs as its output.
 
@@ -117,7 +117,7 @@ sskm query -l genome.sskm ACGTTGCATGCAAGGCTTACGGATCGATTACGG    # one sequence, a
 | `-o, --output` | stdout | Result file. |
 | `-t, --threads` | 8 | Threads for `-i`. The output does not depend on it. |
 
-**Reading the output.** One value per k-mer, `1` (present) or `0` (absent), in the order of the input. They are separated by commas and line breaks. A line is *not* a sequence: it covers a run of consecutive k-mers that share a minimizer, and there are no sequence names or boundaries.
+**Reading the output.** One value per k-mer, `1` (present) or `0` (absent), in the order of the input. They are separated by commas and line breaks. Line breaks group k-mers by minimizer or separate runs of invalid windows. The output contains no sequence names or record boundaries.
 
 A sequence of length `L` gives `L - k + 1` values, the first one for the k-mer that starts at its first letter (none if it is shorter than `k`). To get one value per line:
 
