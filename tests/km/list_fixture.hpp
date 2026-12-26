@@ -6,10 +6,15 @@
 
 #include <cstdint>
 #include <fstream>
+#include <algorithm>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
+#include <algorithms/ParallelQuery.hpp>
 #include <algorithms/SortedSkmerListBuilder.hpp>
 #include <algorithms/WidthDispatch.hpp>
 
@@ -58,6 +63,52 @@ inline void build(const km::sortedlist::SortedListBuildParams& p) {
             build_sorted_list<gen, store>(p, b);
         });
     });
+}
+
+// Text written by `sskm query -l list -i fasta -t threads`.
+inline std::string query(const std::string& list, const std::string& fasta, unsigned threads) {
+    using namespace km::sortedlist;
+    const ListHeaderInfo h {read_list_header(list)};
+    const uint64_t gen_w {std::max<uint64_t>(select_generation_width_bytes(h.k, h.m), h.store_width_bytes)};
+    std::ostringstream os;
+    dispatch_width_bytes(gen_w, [&]<typename gen>() {
+        dispatch_width_bytes(h.store_width_bytes, [&]<typename store>() {
+            auto reader = BucketedSkmerListReader<store>::open(list);
+            if (threads == 1) sequential_query<gen, store>(reader, fasta, os);
+            else              parallel_query<gen, store>(reader, fasta, os, threads);
+        });
+    });
+    return os.str();
+}
+
+// ---- reference implementation, independent of the library: plain strings and std::set ----
+
+inline std::string canonical(const std::string& kmer) {
+    std::string rc(kmer.rbegin(), kmer.rend());
+    for (char& c : rc) c = c == 'A' ? 'T' : c == 'C' ? 'G' : c == 'G' ? 'C' : 'A';
+    return std::min(kmer, rc);
+}
+
+inline std::set<std::string> kmer_set(const std::vector<std::string>& seqs, uint64_t k) {
+    std::set<std::string> out;
+    for (const std::string& s : seqs)
+        for (uint64_t i {0}; i + k <= s.size(); ++i) out.insert(canonical(s.substr(i, k)));
+    return out;
+}
+
+// One '0'/'1' per k-mer of `seq`, in order.
+inline std::string expected_flags(const std::set<std::string>& kmers, const std::string& seq, uint64_t k) {
+    std::string out;
+    for (uint64_t i {0}; i + k <= seq.size(); ++i)
+        out += kmers.count(canonical(seq.substr(i, k))) ? '1' : '0';
+    return out;
+}
+
+// The flags of a query output, without its commas and line breaks.
+inline std::string flags_of(const std::string& text) {
+    std::string out;
+    for (char c : text) if (c != ',' && c != '\n') out += c;
+    return out;
 }
 
 } // namespace list_fixture

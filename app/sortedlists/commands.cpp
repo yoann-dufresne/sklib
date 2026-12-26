@@ -271,18 +271,16 @@ int run_query(const QueryOptions& opts) {
                     // down-convert each skmer to the stored width before searching.
                     const uint64_t k = reader.k(), m = reader.m(), b = reader.quotient_bits();
                     km::SkmerManipulator<gen> manip{k, m};
-                    std::string seq = *opts.sequence;
-                    km::SeqSkmerator<gen> seq_skmerator{manip, seq};
-
-                    std::vector<std::vector<uint8_t>> results;
-                    std::vector<uint8_t> buf;
-                    for (const km::Skmer<gen>& s : seq_skmerator) {
-                        const uint64_t bid {reader.route_minimizer(manip.minimizer(s))};
-                        const km::Skmer<store> trunc {km::truncate_skmer<gen, store>(k, m, b, s)};
-                        reader.query_into(bid, trunc, buf);
-                        results.push_back(buf);
-                    }
-                    km::sortedlist::util::print_query_results(results, *os);
+                    std::string text;
+                    km::sortedlist::util::SequenceQuerier<gen>{manip}.query(*opts.sequence,
+                        [&](const km::Skmer<gen>& s, std::vector<uint8_t>& flags) {
+                            const uint64_t bid {reader.route_minimizer(manip.minimizer(s))};
+                            reader.query_into(bid, km::truncate_skmer<gen, store>(k, m, b, s), flags);
+                        }, text);
+                    std::cerr << "PRINTING RESULT" << std::endl;
+                    if (text.empty())
+                        std::cout << "EMPTY RESULT VECTOR!" << std::endl;
+                    *os << text;
                 }
             });
         });

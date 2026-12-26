@@ -1009,12 +1009,15 @@ public:
      * independent of the surrounding context, so the same k-mer is stored and
      * queried identically (issue #7).
      * @param skmer Super-k-mer to canonicalize in place
+     * @return true if the super-k-mer was replaced by its reverse complement
      **/
-    void canonicalize(Skmer<kuint>& skmer) const
+    bool canonicalize(Skmer<kuint>& skmer) const
     {
         Skmer<kuint> rc {reverse_complement(skmer)};
-        if (rc.m_pair < skmer.m_pair)
-            skmer = rc;
+        if (!(rc.m_pair < skmer.m_pair))
+            return false;
+        skmer = rc;
+        return true;
     }
 
     /** Finalize a yielded super-k-mer for the φ-ordered sorted list: pick the raw
@@ -1269,8 +1272,11 @@ public:
     /** Re-derive the strand-invariant canonical frame of every k-mer in `sk`, then regroup
      * consecutive k-mers that share the same minimizer occurrence and orientation into compact
      * super-k-mers. Each emitted piece is canonical + phi-permuted (ready for the sorted list).
-     * Used only on the rare ambiguous super-k-mer; the common case takes the fast path. **/
-    void canonical_pieces(const Skmer<kuint>& sk, std::vector<Skmer<kuint>>& out) const
+     * Used only on the rare ambiguous super-k-mer; the common case takes the fast path.
+     * Pieces are appended in the order of their k-mers in `sk`; reversed[i] (optional) tells whether
+     * piece i is stored as the reverse complement of its orientation in `sk`. **/
+    void canonical_pieces(const Skmer<kuint>& sk, std::vector<Skmer<kuint>>& out,
+                          std::vector<uint8_t>* reversed = nullptr) const
     {
         const std::vector<kuint> S {decode_to_nucleotides(sk)};
         const uint64_t L {S.size()};
@@ -1306,6 +1312,7 @@ public:
                     piece = reverse_complement(piece);
                 permute_minimizer_slot(piece);
                 out.push_back(piece);
+                if (reversed) reversed->push_back(orient[g0] == static_cast<uint8_t>(reverse_c));
                 g0 = i;
             }
         }

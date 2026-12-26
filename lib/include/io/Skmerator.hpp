@@ -118,6 +118,10 @@ public:
         // next operator++ calls. Empty (idx==size) for the normal single-piece yield.
         std::vector<Skmer<kuint> > m_split_pending;
         uint64_t m_split_idx {0};
+        // Strand of the yielded super-k-mer, and of each pending piece (see is_forward()).
+        bool m_yield_forward {true};
+        std::vector<uint8_t> m_split_forward;
+        std::vector<uint8_t> m_split_reversed; // scratch of finalize_and_yield
 
         // Position tracking (only when TrackPos). m_slot_creation[slot] = the absolute sequence index
         // m_ptr_current had when that ring-buffer slot was last written; m_yield_pos = the creation
@@ -136,6 +140,12 @@ public:
         // Absolute index (in the bound sequence) of the currently-yielded super-k-mer. Only meaningful
         // when TrackPos; used by the chunked parallel producer to assign each super-k-mer to one chunk.
         int64_t yielded_position() const { return m_yield_pos; }
+
+        // Strand on which the currently-yielded super-k-mer is written. true: its k-mers, from the one
+        // holding the whole prefix to the one holding the whole suffix, are in the order of the
+        // sequence. false: it is the reverse complement, and they are in the opposite order.
+        // The super-k-mers themselves always come in the order of their k-mers in the sequence.
+        bool is_forward() const { return m_yield_forward; }
 
     protected:
         // Construct an iterator without control on the file stream
@@ -194,6 +204,8 @@ public:
 
             m_split_pending = other.m_split_pending;
             m_split_idx = other.m_split_idx;
+            m_yield_forward = other.m_yield_forward;
+            m_split_forward = other.m_split_forward;
 
             return *this;
         }
@@ -292,13 +304,16 @@ public:
         // and regroups consecutive same-frame k-mers into compact super-k-mers. Construction and
         // query both reach this, so they stay consistent at any m (this is the v0.4.2 fix that
         // retired the old m>=7 CLI guard).
-        void finalize_and_yield()
+        //
+        // slot_forward: strand of m_yielded_skmer, as recorded when its candidate was built.
+        void finalize_and_yield(const bool slot_forward)
         {
             m_split_pending.clear();
             m_split_idx = 0;
 
             Skmer<kuint>& sk {m_rator.m_yielded_skmer};
-            m_manip.canonicalize(sk); // raw canonical orientation (RC works on raw layout)
+            const bool flipped {m_manip.canonicalize(sk)}; // raw canonical orientation (RC works on raw layout)
+            m_yield_forward = slot_forward != flipped;
 
             if (!m_manip.minimizer_is_ambiguous(sk))
             {
@@ -307,13 +322,24 @@ public:
             }
 
             // Ambiguous minimizer: re-frame per k-mer, strand-invariantly, then regroup.
-            m_manip.canonical_pieces(sk, m_split_pending);
+            m_split_reversed.clear();
+            m_manip.canonical_pieces(sk, m_split_pending, &m_split_reversed);
             if (m_split_pending.empty()) // defensive: no contained k-mer -> keep whole
             {
                 m_manip.permute_minimizer_slot(sk);
                 return;
             }
+            m_split_forward.resize(m_split_pending.size());
+            for (size_t i {0}; i < m_split_pending.size(); i++)
+                m_split_forward[i] = m_yield_forward != static_cast<bool>(m_split_reversed[i]);
+            // The pieces were cut along sk: put them back in the order of the sequence.
+            if (!m_yield_forward)
+            {
+                std::reverse(m_split_pending.begin(), m_split_pending.end());
+                std::reverse(m_split_forward.begin(), m_split_forward.end());
+            }
             m_rator.m_yielded_skmer = m_split_pending[0];
+            m_yield_forward = m_split_forward[0];
             m_split_idx = 1;
         }
 
@@ -322,6 +348,7 @@ public:
             // cout << "operator++" << endl;
             // Drain any pending per-k-mer split pieces before advancing.
             if (m_split_idx < m_split_pending.size()) {
+                m_yield_forward = m_split_forward[m_split_idx];
                 m_rator.m_yielded_skmer = m_split_pending[m_split_idx++];
                 return *this;
             }
@@ -361,7 +388,7 @@ public:
                     {
                         m_rator.m_yielded_skmer = skmer;
                         m_manip.mask_absent_nucleotides(m_rator.m_yielded_skmer);
-                        finalize_and_yield();
+                        finalize_and_yield(m_skmer_orientation[m_ptr_last_round & m_buffer_mask]);
 
                         // Avoid jumping around the final condition of the do-while
                         if ((m_ptr_last_round & m_buffer_mask) == (m_ptr_current & m_buffer_mask))
@@ -384,6 +411,7 @@ public:
             {
                 // -- Save the skmer to eventually yield
                 m_rator.m_yielded_skmer = m_skmer_buffer_array[(m_ptr_current + 1) & m_buffer_mask];
+                const bool yielded_forward {static_cast<bool>(m_skmer_orientation[(m_ptr_current + 1) & m_buffer_mask])};
                 if constexpr (TrackPos)
                     m_yield_pos = m_slot_creation[(m_ptr_current + 1) & m_buffer_mask];
                 // pp << m_rator.m_yielded_skmer;
@@ -427,7 +455,7 @@ public:
                 if (m_rator.m_yielded_skmer.m_pref_size + m_rator.m_yielded_skmer.m_suff_size >= k - m)
                 {
                     m_manip.mask_absent_nucleotides(m_rator.m_yielded_skmer);
-                    finalize_and_yield();
+                    finalize_and_yield(yielded_forward);
                     if ((m_remaining_nucleotides + k - m) == 0) {
                         yield_needed = true;
                         break;
@@ -479,7 +507,7 @@ public:
             m_rator.m_yielded_skmer.m_pref_size = m_rator.m_yielded_skmer.m_suff_size = 0;
             if constexpr (TrackPos)
                 m_yield_pos = static_cast<int64_t>(m_ptr_current);
-            finalize_and_yield();
+            finalize_and_yield(m_manip.is_forward());
             return *this;
         }
 
@@ -844,6 +872,9 @@ public:
         {
             return m_seq_rator.current_skmer();
         }
+
+        // Strand of the current super-k-mer in its record (see SeqSkmerator::Iterator::is_forward).
+        bool is_forward() const { return m_skmer_iterator.is_forward(); }
 
         Iterator& operator++()
         {

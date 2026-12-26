@@ -13,6 +13,7 @@
 
 
 #include <algorithms/ColinearChaining.hpp>
+#include <algorithms/SequenceQuery.hpp>
 #include <io/Skmer.hpp>
 #include <io/Skmerator.hpp>
 
@@ -761,26 +762,10 @@ class SortedVirtualSkmerList {
         return result;
     }
 
+    // Query every k-mer of a FASTA/FASTQ file (output format: see SequenceQuery.hpp).
     void query(const std::string filename, std::ostream& os = std::cout) {
-        constexpr uint64_t MAX_INGESTED_SKMER {4096};
-        // Enumerate super-k-mers from the file and query them one after another,
-        // flushing results in bounded groups to keep memory flat.
-        km::FileSkmerator<kuint> file_skmerator {m_manip, filename};
-
-        std::vector<km::Skmer<kuint>> buffer;
-        buffer.reserve(MAX_INGESTED_SKMER);
-
-        for (km::Skmer<kuint> const skmer : file_skmerator){
-          buffer.emplace_back(skmer);
-          if (buffer.size() == MAX_INGESTED_SKMER){
-            km::sortedlist::util::print_query_results(query_skmer_batch(buffer), os);
-            buffer.clear();
-          }
-        }
-
-        // taking care of the last elements, if present
-        if (!buffer.empty())
-          km::sortedlist::util::print_query_results(query_skmer_batch(buffer), os);
+        km::sortedlist::util::query_file<kuint>(m_manip, filename, os,
+            [&](const Skmer<kuint>& skmer, std::vector<uint8_t>& flags) { flags = query_skmer(skmer); });
     }
 
     void add_list(std::vector<Skmer<kuint>>&  list){
@@ -1507,8 +1492,9 @@ public:
 // (and cached), so query RAM is bounded by the touched buckets, not the whole index.
 // Move-only (owns an ifstream); obtained via open(), with `kuint` of the width given by
 // read_list_header(). open() throws on a missing file, an older format or another width.
-// The presence flags returned by the query methods follow the orientation of the super-k-mer,
-// which may be the reverse of the input's (see ParallelQuery.hpp).
+// The presence flags returned by the query methods that take a super-k-mer follow its stored
+// orientation, which may be the reverse of the sequence's (SeqSkmerator::Iterator::is_forward tells).
+// The text written by query() always follows the sequence.
 template<typename kuint>
 class BucketedSkmerListReader {
 public:
@@ -1674,24 +1660,10 @@ public:
         return result;
     }
 
-    // Enumerate super-k-mers from a file and query them, flushing results in bounded groups.
+    // Query every k-mer of a FASTA/FASTQ file (output format: see SequenceQuery.hpp).
     void query(const std::string& filename, std::ostream& os = std::cout) {
-        constexpr uint64_t MAX_INGESTED_SKMER {4096};
-        km::FileSkmerator<kuint> file_skmerator {m_manip, filename};
-
-        std::vector<km::Skmer<kuint>> buffer;
-        buffer.reserve(MAX_INGESTED_SKMER);
-
-        for (km::Skmer<kuint> const skmer : file_skmerator){
-            buffer.emplace_back(skmer);
-            if (buffer.size() == MAX_INGESTED_SKMER){
-                km::sortedlist::util::print_query_results(query_skmer_batch(buffer), os);
-                buffer.clear();
-            }
-        }
-
-        if (!buffer.empty())
-            km::sortedlist::util::print_query_results(query_skmer_batch(buffer), os);
+        km::sortedlist::util::query_file<kuint>(m_manip, filename, os,
+            [&](const Skmer<kuint>& skmer, std::vector<uint8_t>& flags) { query_skmer_into(skmer, flags); });
     }
 
 private:

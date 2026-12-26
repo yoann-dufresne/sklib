@@ -1892,22 +1892,16 @@ TEST(QueryTest, QueryOutputWorking)
     list.query(filename, captured);
     const std::string actual = captured.str();
 
-    // Compute the reference output via the lower-level API on the same file.
+    // Compute the reference output via the lower-level API on the same file, each line put back in the
+    // order of the sequence.
     km::SkmerManipulator<kuint> manip{k, m};
     km::FileSkmerator<kuint> file_skmerator{manip, filename};
-    std::vector<km::Skmer<kuint>> file_skmers;
-    for (km::Skmer<kuint> const& s : file_skmerator) {
-        file_skmers.push_back(s);
-    }
-    ASSERT_FALSE(file_skmers.empty()) << "test data file produced no skmers";
+    std::string expected;
+    for (auto it = file_skmerator.begin(); it != file_skmerator.end(); ++it)
+        km::sortedlist::util::append_result(expected, list.query_skmer(*it), it.is_forward());
 
-    auto batch_results = list.query_skmer_batch(file_skmers);
-    std::ostringstream expected;
-    km::sortedlist::util::print_query_results(batch_results, expected);
-
-    ASSERT_FALSE(actual.empty()) << "query() wrote nothing to its ostream";
-    ASSERT_EQ(actual, expected.str())
-        << "query(filename, os) output diverges from query_skmer_batch + print_query_results";
+    ASSERT_FALSE(expected.empty()) << "test data file produced no skmers";
+    ASSERT_EQ(actual, expected) << "query(filename, os) output diverges from query_skmer";
 
     // Format sanity: every character must be '0', '1', ',', or '\n'.
     for (char c : actual) {

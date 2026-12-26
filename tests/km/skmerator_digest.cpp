@@ -99,11 +99,14 @@ struct Case { uint64_t k, m; std::size_t len; uint64_t seed; uint64_t golden; };
 // in the regions that held those duplicates (every differing region had more k-mers in the old
 // stream; k15m4 is a pure removal of 10 records) and emit each k-mer exactly once. The four other
 // cases had no duplicate and their digests are unchanged.
+// The first four cases regenerated when the pieces of a split (ambiguous) super-k-mer were put in the
+// order of the sequence (bug14_query_order.cpp): same records, those of a super-k-mer read on the
+// reverse strand come in the opposite order.
 const Case kCases[] = {
-    {21, 11, 300000, 0xC0FFEEu,    0x6fded3230087a10bULL},
-    {21,  7, 200000, 0x1234567u,   0xa7e7701c4ff3a5d6ULL},
-    {15,  4, 200000, 0xABCDEFu,    0x1c1826fd26ca2012ULL},
-    {11,  2, 100000, 0x55AA55AAu,  0xba2091c773a1b198ULL},
+    {21, 11, 300000, 0xC0FFEEu,    0x06b28af2ffe58553ULL},
+    {21,  7, 200000, 0x1234567u,   0xa7b9ca6ad211d6c2ULL},
+    {15,  4, 200000, 0xABCDEFu,    0x2fb96ca832f01a7eULL},
+    {11,  2, 100000, 0x55AA55AAu,  0xb44faa6803f1aa58ULL},
     {31, 15, 150000, 0xDEADBEEFu,  0x099c054d5a7a9bbfULL},
     {63, 31,  80000, 0x99887766u,  0x44e91f0d9174adc1ULL},
 };

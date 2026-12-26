@@ -30,6 +30,13 @@ expect 1 query -l A -i b.fa -o b.fa
 expect 1 construct -k 21 -m 11 -f b.fa -o b.fa
 same A A.ref "list A modified"; same B B.ref "list B modified"; same b.fa b.ref "FASTA input modified"
 
+# ---- values of a query follow the order of its k-mers ----
+# b = 25 bases of a, then something else: only its k-mers 1 to 5 are in A.
+for q in "-i b.fa -t 1" "-i b.fa -t 4" "$B"; do
+    expect 0 query -l A $q
+    [ "$(tr -d ',\n' <out)" = 111110000000000000000 ] || bad "query $q: values out of order: $(tr '\n' ' ' <out)"
+done
+
 # ---- end ----
 [ $failures = 0 ] && echo "all command line checks passed"
 exit $((failures > 0))

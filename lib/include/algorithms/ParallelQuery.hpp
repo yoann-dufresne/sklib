@@ -5,9 +5,8 @@
 //
 // Output format, the same for both: one line per query super-k-mer (a run of consecutive k-mers
 // sharing a minimizer), holding one comma-separated 0/1 per k-mer. Lines follow the input order and
-// carry no sequence name or boundary. WARNING: within a line the values follow the orientation in
-// which the super-k-mer is stored, which may be the reverse of the query's: count them, do not map
-// them back to positions.
+// carry no sequence name or boundary. Within a line the values follow the input too, so the values of
+// a sequence of length L, read in order, are those of its L - k + 1 consecutive k-mers.
 //
 // parallel_query() (std-library only): the calling thread slices the input into work items (runs of
 // whole records, or chunks of a long one); n_threads workers parse and query them against a shared
@@ -61,19 +60,6 @@ struct WorkBatch {
     uint64_t seq;
     std::vector<std::pair<uint64_t, Skmer<store>>> items;
 };
-
-// Append one presence vector to `out` exactly as the sequential print_query_results would: comma-
-// separated booleans followed by '\n', or nothing for an empty result (a skmer with no valid k-mer
-// position). Appending into a reused string keeps formatting allocation-free on the hot path.
-inline void append_result(std::string& out, const std::vector<uint8_t>& result) {
-    if (result.empty()) return;
-    out += result[0] ? '1' : '0';
-    for (size_t i {1}; i < result.size(); ++i) {
-        out += ',';
-        out += result[i] ? '1' : '0';
-    }
-    out += '\n';
-}
 
 // Bounded FIFO hand-off between the single producer and the consumers. push() blocks while full
 // (backpressure caps in-flight RAM); pop() blocks until a batch is available and returns false once
@@ -265,18 +251,18 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
                 cv_space.notify_one();
 
                 text.clear();
-                auto run_one = [&](const km::Skmer<gen>& sk) {
+                auto run_one = [&](const km::Skmer<gen>& sk, const bool forward) {
                     const uint64_t bid {reader.route_minimizer(manip.minimizer(sk))};
                     const km::Skmer<store> trunc {km::truncate_skmer<gen, store>(k, m, b, sk)};
                     reader.query_into(bid, trunc, res);
-                    append_result(text, res);
+                    util::append_result(text, res, forward);
                 };
 
                 for (const std::shared_ptr<const std::string>& rec : item.whole) {
                     if (rec->length() < k) continue;      // matches FileSkmerator::init_record
                     buf_whole.assign(*rec);
                     it_whole.reset();
-                    for (; !it_whole.consumed(); ++it_whole) run_one(*it_whole);
+                    for (; !it_whole.consumed(); ++it_whole) run_one(*it_whole, it_whole.is_forward());
                 }
                 if (item.big) {
                     const int64_t L {static_cast<int64_t>(item.big->size())};
@@ -287,7 +273,7 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
                     for (; !it_big.consumed(); ++it_big) {
                         const int64_t orig {s0 + it_big.yielded_position()};
                         if (orig < item.a || (item.b != L && orig >= item.b)) continue;
-                        run_one(*it_big);
+                        run_one(*it_big, it_big.is_forward());
                     }
                 }
                 sink.put(item.idx, std::move(text));
@@ -366,28 +352,12 @@ void parallel_query(BucketedSkmerListReader<store>& reader, const std::string& f
 template<typename gen, typename store = gen>
 void sequential_query(BucketedSkmerListReader<store>& reader, const std::string& filename,
                       std::ostream& os) {
-    using namespace parallel_detail;
     const uint64_t k = reader.k(), m = reader.m(), b = reader.quotient_bits();
     km::SkmerManipulator<gen> manip{k, m};
-    km::FileSkmerator<gen> file_skmerator{manip, filename};
-
-    std::vector<uint8_t> buf;
-    std::string text;
-    constexpr uint64_t FLUSH {4096};
-    uint64_t since_flush {0};
-    for (const km::Skmer<gen> skmer : file_skmerator) {
+    util::query_file<gen>(manip, filename, os, [&](const km::Skmer<gen>& skmer, std::vector<uint8_t>& flags) {
         const uint64_t bid {reader.route_minimizer(manip.minimizer(skmer))};
-        const km::Skmer<store> trunc {km::truncate_skmer<gen, store>(k, m, b, skmer)};
-        reader.query_into(bid, trunc, buf);
-        append_result(text, buf);
-        if (++since_flush >= FLUSH) {
-            os.write(text.data(), static_cast<std::streamsize>(text.size()));
-            text.clear();
-            since_flush = 0;
-        }
-    }
-    if (!text.empty())
-        os.write(text.data(), static_cast<std::streamsize>(text.size()));
+        reader.query_into(bid, km::truncate_skmer<gen, store>(k, m, b, skmer), flags);
+    });
 }
 
 } // namespace sortedlist
